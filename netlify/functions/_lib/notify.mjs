@@ -322,6 +322,72 @@ export async function sendFeeReminder(app, schema, stage, opts) {
   return { to, from, subject, text, html };
 }
 
+// ── started, full application not sent ─────────────────────────────────────
+
+/** "March 3, 2027" from YYYY-MM-DD (UTC-safe). */
+const dayLabel = (d) => new Date(`${String(d).slice(0, 10)}T12:00:00Z`).toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric", timeZone: "UTC" });
+
+/**
+ * The two date-based sentences for the start reminders. Both come from the
+ * departure's real start date and are "" when it isn't known — or when the
+ * deadline they mention has already passed — so the email never claims a
+ * date or a deadline that isn't true. Pure (tested).
+ *   startLine  "Southeast Asia Gap Semester departs on February 9, 2027 — 10 weeks from now."
+ *   planLine   "Monthly payment plans are only offered to students accepted at least 90 days
+ *               before their program starts — for you, that means being accepted by November 11, 2026."
+ */
+export function startReminderLines(app, start, now = new Date()) {
+  const out = { startLine: "", planLine: "" };
+  if (!/^\d{4}-\d{2}-\d{2}/.test(String(start || ""))) return out;
+  const startAt = new Date(`${String(start).slice(0, 10)}T00:00:00Z`);
+  const days = Math.floor((startAt - now) / 864e5);
+  if (days <= 0) return out;
+  const program = app.program || "Your program";
+  const away = days < 21 ? `${days} days from now` : days < 120 ? `${Math.round(days / 7)} weeks from now` : `about ${Math.round(days / 30.4)} months from now`;
+  out.startLine = `**${program}** departs on **${dayLabel(start)}** — ${away}.`;
+  // Plans need acceptance before these points (plans-kit: monthly ≥ 90 days, two instalments ≥ 75).
+  // A week is left for the interview and decision, so the deadline quoted is the date to FINISH by.
+  const finishBy = (minDays) => new Date(startAt.getTime() - (minDays + 7) * 864e5);
+  const fmt = (d) => dayLabel(d.toISOString());
+  if (finishBy(90) > now) {
+    out.planLine = `Monthly payment plans are only available to students accepted at least 90 days before their program starts. To keep that option open, finish your application by **${fmt(finishBy(90))}**.`;
+  } else if (finishBy(75) > now) {
+    out.planLine = `It's now too close to departure for monthly payments, but paying in two instalments is still possible if you're accepted at least 75 days before the start. To keep that option open, finish your application by **${fmt(finishBy(75))}**.`;
+  }
+  return out;
+}
+
+/** Subject, text and HTML for start reminder `stage` (1–4). Pure (tested). */
+export function startReminderContent(app, schema, stage, { link, closeDate, start = null, now = new Date() } = {}) {
+  const tpl = TK.emailTemplate(schema, `startReminder${stage}`);
+  const lines = startReminderLines(app, start, now);
+  const vars = {
+    firstName: app.answers?.preferredName || app.first_name || "there",
+    program: app.program || "your Pacific Discovery program",
+    term: app.term || "",
+    link: link || "",
+    startLine: lines.startLine,
+    planLine: lines.planLine,
+    closeDate: closeDate ? new Date(closeDate).toLocaleDateString("en-US", { month: "long", day: "numeric", timeZone: "UTC" }) : "",
+  };
+  // Empty placeholders leave blank paragraphs — collapse them.
+  const tidy = (s) => s.replace(/\s*\(\s*\)/g, "").replace(/\n[ \t]*\n(?:[ \t]*\n)+/g, "\n\n").trim();
+  const body = tidy(TK.fillTemplate(tpl.body, vars));
+  const subject = TK.fillTemplate(tpl.subject, vars).replace(/\s*\(\s*\)/g, "").replace(/\s{2,}/g, " ").trim();
+  const advisor = TK.advisorBlock(schema);
+  return { subject, text: familyEmailText(body, null, advisor), html: familyEmailHtml(body, null, advisor), enabled: tpl.enabled };
+}
+
+/** The student only — at step 1 there are no parents on the application yet. */
+export async function sendStartReminder(app, schema, stage, opts) {
+  const to = familyRecipients(app);
+  if (!to.length) throw new Error("No valid recipient email");
+  const { subject, text, html } = startReminderContent(app, schema, stage, opts);
+  const { from, replyTo } = applicantFrom();
+  await transport().sendMail({ from, to: to.join(", "), replyTo, subject, text, html });
+  return { to, from, subject, text, html };
+}
+
 // ── decision: not accepted ─────────────────────────────────────────────────
 
 /** Subject, text and HTML for the "not accepted" email. Pure (tested). */

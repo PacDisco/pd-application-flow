@@ -36,6 +36,8 @@ export const STAGES = {
   declined: [/declined/i, /not\s*accepted/i, /rejected/i, /unsuccessful/i, /closed\s*lost/i],
   // Withdrew after paying the deposit (what's been paid is kept, per the terms).
   cancelled: [/cancel/i],
+  // Withdrew before paying a deposit (and the fallback when there's no Cancelled stage).
+  closedLost: [/closed\s*lost/i, /^lost$/i],
   // Tuition paid in full.
   closedWon: [/closed\s*won/i, /^won$/i],
 };

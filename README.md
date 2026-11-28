@@ -385,6 +385,18 @@ Wording is edited in the dashboard (Fee, interview & text → *Email: applicatio
 
 ## Application-fee reminders
 
+### "Finish your application" emails (started, full application not sent)
+
+The same hourly function emails students who completed step 1 but haven't sent the full application: **4 hours, 2 days, 5 days and 10 days** after starting (templates `startReminder1`–`4` in `public/terms-kit.mjs`), with a personal continue link. At 14 days the application is marked closed for these emails (finishing later still works). They stop as soon as the full application is in, or when the application is withdrawn, decided, or admissions stops reminders.
+
+The urgency is real, never invented: `{startLine}` gives the departure's actual start date (from the HubSpot program record), and `{planLine}` gives the date to finish by to keep monthly payments (accepted 90+ days before the start), or two instalments (75+ days), allowing a week for the interview. Either line is left out when the date isn't known or has passed.
+
+On by default. Switch off with `STEP1_REMINDERS=off` on the Netlify site, or `settings.startReminders.enabled = false` in the form settings. Each template can be turned off or reworded with `settings.emails.startReminderN`. Switching on never sends a burst: only the latest due email goes. Each email is logged on the student's HubSpot timeline with the personal link removed. State is stored in `applications.reminders.start`.
+
+### Withdrawn → deal closed in HubSpot
+
+Also hourly (`_lib/deal-close.mjs`): every withdrawn application whose deal isn't closed yet has the deal moved to **Closed Lost** in whichever pipeline it's in (PD Applications or a program pipeline), with `closed_lost_reason` set. If they had paid a deposit, it goes to **Cancelled** instead where the pipeline has that stage. This catches withdrawals however they were made, including the dashboard setting the status directly, and the first runs clear the backlog (25 per run). The deal is left alone if it's already closed, if another application that isn't withdrawn shares it, or if it's at Deposit Paid with no deposit recorded in pd-apply. That last case is flagged on the application (`sync.hsLost`) so someone checks it. **Retry sync** clears a failed attempt so the next run tries again. A deal that's been closed isn't reopened automatically if an application is restored.
+
 `netlify/functions/apply-reminders.mjs` runs hourly (Netlify scheduled function). For each application with the full application in, no fee paid, not withdrawn and not stopped by admissions, it sends reminder 1–4 at **1, 4, 10 and 21 days** after `step2_at`, then marks it closed at 28 days (`_lib/reminders.mjs`). Emails go to the student and every parent/guardian (same sender setup as above) with a personal **continue your application** link — a fresh resume token per email, stored hashed in `applications.link_token_hashes` (all kept, so every emailed link keeps working for good), and the applicant's own browser token keeps working.
 
 Off until switched on in the dashboard (Fee, interview & text → Reminders, then Publish). The switch-on time is recorded and only applications completed after it are reminded. Needs pd-dashboard's `MIGRATION-reminders.sql`. A missed run sends only the latest due reminder; each send is claimed in the database first so overlapping runs can't double-send; a failed send is released and retried next hour (`reminders.lastError`). At most 60 emails per run.

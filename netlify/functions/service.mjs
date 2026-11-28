@@ -82,7 +82,8 @@ export default async (req) => {
       if (!app) return json({ error: "Not found" }, 404);
       // A manual retry clears recorded errors so failed targets run again.
       await db()`UPDATE applications SET sync_lock = NULL,
-        sync = sync - 'hsError' - 'hsPaidError' - 'hsInterviewError' WHERE id = ${id}`;
+        sync = (sync - 'hsError' - 'hsPaidError' - 'hsInterviewError')
+          - (CASE WHEN sync->'hsLost'->>'ok' = 'false' THEN 'hsLost' ELSE '' END) WHERE id = ${id}`;
       // Program / season switched on the HubSpot deal → the application follows.
       const fromDeal = await syncFromDeals({ schema, ids: [id] }).catch((err) => ({ error: err.message }));
       const result = await A.syncApplication(id, { schema });

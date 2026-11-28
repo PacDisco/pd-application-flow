@@ -994,7 +994,8 @@ export async function withdraw(appId, { by = "admissions", reason = "" } = {}, {
     try {
       const deal = await HS.getDeal(app.hubspot_deal_id);
       const pipe = (await HS.dealPipelines()).find((p) => p.id === String(deal?.properties?.pipeline));
-      const st = R.findStage(pipe, "cancelled");
+      // Cancelled (deposit kept) where the pipeline has it, else Closed Lost (e.g. PD Applications).
+      const st = R.findStage(pipe, "cancelled") || R.findStage(pipe, "closedLost");
       if (st && R.isForward(pipe, deal?.properties?.dealstage, st)) { await HS.updateDeal(app.hubspot_deal_id, { dealstage: st.id }); stage = st.label; }
     } catch (err) { log.error?.("[withdraw hubspot]", err.message); }
   }

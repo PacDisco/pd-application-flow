@@ -246,6 +246,72 @@ DEFAULT_EMAILS.feeReminder4 = {
   ].join('\n'),
 };
 
+// Started (step 1) but never sent the full application: sent 4 hours, 2, 5
+// and 10 days after starting (see netlify/functions/_lib/start-reminders.mjs).
+// {startLine} and {planLine} are built from the departure's real start date
+// (HubSpot program record) and are empty when it isn't known, so nothing here
+// promises a date or a deadline that isn't true.
+DEFAULT_EMAILS.startReminder1 = {
+  subject: 'Your {program} application is saved — about 10 minutes to finish',
+  body: [
+    'Hi {firstName},',
+    '',
+    'You\'ve started your application for **{program}** ({term}) — nice work. Everything you entered is saved.',
+    '',
+    'The next part is the full application, which takes most people 10–15 minutes. After that you book a short interview with our admissions team.',
+    '',
+    '[Finish my application]({link})',
+    '',
+    '{startLine}',
+    ...SIGN_OFF,
+  ].join('\n'),
+};
+DEFAULT_EMAILS.startReminder2 = {
+  subject: '{program} {term}: places are limited',
+  body: [
+    'Hi {firstName},',
+    '',
+    'Your **{program}** ({term}) application is still waiting for you.',
+    '',
+    'Our groups are small, so places on each departure are limited — and we review completed applications in the order they come in. Finishing now keeps you in line for a place.',
+    '',
+    '{planLine}',
+    '',
+    '[Finish my application]({link})',
+    ...SIGN_OFF,
+  ].join('\n'),
+};
+DEFAULT_EMAILS.startReminder3 = {
+  subject: 'Don\'t miss your place on {program}',
+  body: [
+    'Hi {firstName},',
+    '',
+    '{startLine}',
+    '',
+    'Students who finish their application earlier get the most choice — of payment options, and of time to prepare for the trip.',
+    '',
+    '{planLine}',
+    '',
+    '[Finish my application]({link})',
+    '',
+    'If something is holding you back — cost, dates, or questions about the program — book a call with an advisor below, or just reply to this email.',
+    ...SIGN_OFF,
+  ].join('\n'),
+};
+DEFAULT_EMAILS.startReminder4 = {
+  subject: 'We\'ll close your {program} application on {closeDate}',
+  body: [
+    'Hi {firstName},',
+    '',
+    'We haven\'t received your full application for **{program}** ({term}), so we\'ll close it on **{closeDate}** unless you finish it before then.',
+    '',
+    '[Finish my application]({link})',
+    '',
+    'If your plans have changed, no problem — reply and let us know and we\'ll stop these emails.',
+    ...SIGN_OFF,
+  ].join('\n'),
+};
+
 // Admissions decided not to offer a place (dashboard → Applications → Decline).
 DEFAULT_EMAILS.declined = {
   subject: 'Your Pacific Discovery application',
@@ -504,12 +570,17 @@ DEFAULT_EMAILS.insuranceReminder = {
 
 /** The placeholders each message understands, for the dashboard help text. */
 const REMINDER_PLACEHOLDERS = ['firstName', 'program', 'term', 'fee', 'nextStep', 'link', 'closeDate'];
+const START_REMINDER_PLACEHOLDERS = ['firstName', 'program', 'term', 'link', 'startLine', 'planLine', 'closeDate'];
 export const EMAIL_PLACEHOLDERS = {
   feeConfirmation: ['firstName', 'studentName', 'program', 'term', 'fee', 'total', 'date', 'reference', 'interview', 'interviewButton', 'termsUrl'],
   feeReminder1: REMINDER_PLACEHOLDERS,
   feeReminder2: REMINDER_PLACEHOLDERS,
   feeReminder3: REMINDER_PLACEHOLDERS,
   feeReminder4: REMINDER_PLACEHOLDERS,
+  startReminder1: START_REMINDER_PLACEHOLDERS,
+  startReminder2: START_REMINDER_PLACEHOLDERS,
+  startReminder3: START_REMINDER_PLACEHOLDERS,
+  startReminder4: START_REMINDER_PLACEHOLDERS,
   declined: ['firstName', 'program', 'term', 'message', 'refund'],
   accepted: ['firstName', 'program', 'term', 'startDate', 'holdUntil', 'howToPay', 'deposit', 'tuition', 'message', 'flights', 'insurance', 'link'],
   insuranceReminder: ['firstName', 'program', 'term', 'insurance', 'cfarBy', 'link'],
@@ -637,6 +708,10 @@ export function holdDays(schema) {
 export const FEE_REMINDER_DAYS = [1, 4, 10, 21];
 /** Days after the full application when an unpaid application is marked closed. */
 export const FEE_CLOSE_DAYS = 28;
+/** Hours after step 1 (started, full application not sent). Index n → template startReminder{n+1}. */
+export const START_REMINDER_HOURS = [4, 48, 120, 240];
+/** Days after step 1 when an unfinished application is marked closed (and reminders stop). */
+export const START_CLOSE_DAYS = 14;
 
 export function emailTemplate(schema, key) {
   const d = DEFAULT_EMAILS[key] || { subject: '', body: '' };
