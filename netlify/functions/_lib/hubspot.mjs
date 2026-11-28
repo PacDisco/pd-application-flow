@@ -118,17 +118,56 @@ export async function findContactByEmail(email) {
   return data?.results?.[0] || null;
 }
 
+/**
+ * Dropdown / radio / checkbox properties only accept their internal option
+ * values. The form sends the answer as text ("United States", "Female"), so
+ * each value is matched to an option — by value, then by label, ignoring
+ * case — before writing. Multi-answers ("A, B") become "a;b". A value with no
+ * matching option is left out and reported, instead of making HubSpot reject
+ * the write. Non-enumeration properties pass through untouched. If HubSpot
+ * won't show a property's definition (missing schema scope), the value is
+ * sent as-is and withPropRetry still protects the write.
+ */
+const PLAIN_TEXT = new Set(["email", "firstname", "lastname", "mobilephone", "phone", "address", "city", "state", "zip"]);
+export async function fitEnumerations(objectType, props) {
+  const out = { ...props };
+  const unmatched = [];
+  const norm = (s) => String(s ?? "").trim().toLowerCase();
+  for (const [name, raw] of Object.entries(props)) {
+    if (PLAIN_TEXT.has(name) || raw == null || raw === "") continue;
+    let options;
+    try { options = await propertyOptions(objectType, name); } catch { continue; }
+    if (!options?.length) continue;
+    const usable = options.filter((o) => !o.hidden && o.value !== "");
+    const find = (v) => {
+      const n = norm(v);
+      return usable.find((o) => o.value === String(v).trim())
+        || usable.find((o) => norm(o.value) === n)
+        || usable.find((o) => norm(o.label) === n);
+    };
+    const whole = find(raw);
+    if (whole) { out[name] = whole.value; continue; }
+    const parts = String(raw).split(/\s*[;,]\s*/).filter(Boolean);
+    const hits = parts.length > 1 ? parts.map(find) : [];
+    if (hits.length && hits.every(Boolean)) { out[name] = hits.map((o) => o.value).join(";"); continue; }
+    delete out[name];
+    unmatched.push(`${name} ("${String(raw).slice(0, 60)}" is not a HubSpot option)`);
+  }
+  return { props: out, unmatched };
+}
+
 /** Create or update the contact. Returns { id, dropped }. */
 export async function upsertContact(email, props) {
   const existing = await findContactByEmail(email);
-  const body = clean({ ...props, email: String(email).toLowerCase() });
+  const fitted = await fitEnumerations("contacts", clean({ ...props, email: String(email).toLowerCase() }));
+  const body = fitted.props;
   if (existing) {
     const { dropped } = await withPropRetry(body, (p) => hs(`/crm/v3/objects/contacts/${existing.id}`, { method: "PATCH", body: { properties: p } }));
-    return { id: String(existing.id), created: false, dropped };
+    return { id: String(existing.id), created: false, dropped: [...fitted.unmatched, ...dropped] };
   }
   try {
     const { result, dropped } = await withPropRetry(body, (p) => hs("/crm/v3/objects/contacts", { method: "POST", body: { properties: p } }));
-    return { id: String(result.id), created: true, dropped };
+    return { id: String(result.id), created: true, dropped: [...fitted.unmatched, ...dropped] };
   } catch (err) {
     // Lost a race with the HubSpot forms tracker / another submission.
     if (err.status === 409) {
@@ -147,10 +186,11 @@ export async function getContact(id, properties = []) {
 
 /** PATCH a contact, dropping properties the portal doesn't have. Returns { dropped }. */
 export async function patchContact(id, props) {
-  const body = clean(props);
-  if (!Object.keys(body).length) return { dropped: [] };
+  const fitted = await fitEnumerations("contacts", clean(props));
+  const body = fitted.props;
+  if (!Object.keys(body).length) return { dropped: fitted.unmatched };
   const { dropped } = await withPropRetry(body, (p) => hs(`/crm/v3/objects/contacts/${id}`, { method: "PATCH", body: { properties: p } }));
-  return { dropped };
+  return { dropped: [...fitted.unmatched, ...dropped] };
 }
 
 /** Poll until a contact with this email exists (HubSpot processes form submissions asynchronously). */

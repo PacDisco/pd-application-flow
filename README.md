@@ -5,7 +5,7 @@ The four-step application flow, hosted on Netlify (e.g. `apply.pacificdiscovery.
 | Step | What the applicant does | What happens behind the scenes |
 |---|---|---|
 | 1 · About you | Name, DOB, email, mobile, gender, program, travel dates (mirrors Jotform form `251668678208874`) | Application row created in Neon. Mirrored into Jotform form 1. HubSpot contact created or updated (always). With `HUBSPOT_SYNC=on`, a deal is created in **PD Applications** (amount = program price, `pd_program`, `travel_year`). An alert email goes to **admissions@pacificdiscovery.org** with their details and HubSpot links (reply-to is the applicant). |
-| 2 · Application | The full application (mirrors Jotform form `240277257210046`), incl. photo upload | Saved + mirrored into Jotform form 2 with the same field IDs (identity fields carried over from step 1). HubSpot contact updated with any mapped fields. Unless the fee is already paid, the deal is put in **PD Applications → Application Complete**. If neither pd-apply nor the Zap has made a deal yet, one is created there; if the Zap put it in another pipeline, it's moved. Parent/guardian contacts are created (by email) and associated to the student (**Parent** label) and the deal; the student, parents and deal are associated to the matching **Pacific Discovery program** record (custom object `2-58411705`, matched by program + season + year from its start date) with the **Student** / **Parent** labels the portals use. |
+| 2 · Application | The full application (mirrors Jotform form `240277257210046`), incl. photo upload | Saved + mirrored into Jotform form 2 with the same field IDs (identity fields carried over from step 1). HubSpot contact updated with the student's details (see *Student details on the HubSpot contact*). Unless the fee is already paid, the deal is put in **PD Applications → Application Complete**. If neither pd-apply nor the Zap has made a deal yet, one is created there; if the Zap put it in another pipeline, it's moved. Parent/guardian contacts are created (by email) and associated to the student (**Parent** label) and the deal; the student, parents and deal are associated to the matching **Pacific Discovery program** record (custom object `2-58411705`, matched by program + season + year from its start date) with the **Student** / **Parent** labels the portals use. |
 | 3 · Interview | Books a time in the embedded HubSpot scheduler (`eda-admissions/pacific-discovery-interviews`), prefilled with name + email | The booking moves them on automatically. A note is added to the HubSpot contact/deal. |
 |   | *Can't book?* | After 30 seconds (or straight away if the scheduler doesn't load) a **"Can't find a time, or the calendar won't load?"** option appears. They pick a reason, add an optional note, and continue to payment; admissions@ gets an **Interview needed** email and a note is added in HubSpot. Shown as *Interview needed* in the dashboard. Switch off or change the delay under *Fee, interview & text*. |
 | 4 · Application fee | Pays **$250 + 3.5 % card fee = $258.75** via Stripe Checkout. The refund wording (dashboard → *Fee, interview & text*) and a link to the Program Terms & Conditions are shown on the payment screen and on Stripe's page. | Payment confirmed (return page + webhook, idempotent). The live terms version is recorded on the payment. The student **and every parent/guardian** get the "application fee received" email from admissions@ with the terms at the bottom, and admissions@ gets a "fee paid" alert (both once; only for fees paid in the last 3 days, so re-syncing an old application never emails anyone). Deal moved to the right **program pipeline** → **Application Fee Received**, with `pd_program`, `travel_year` and `payment_N = "250, pi_…, YYYY-MM-DD"`. |
@@ -309,6 +309,28 @@ Nothing is saved or sent in preview: no application is created, and nothing goes
 
 For a full end-to-end test (HubSpot, alerts, real payment), use a real test application with your own email, then mark it **withdrawn** in the dashboard and delete the test contact and deal in HubSpot.
 
+## Student details on the HubSpot contact
+
+The student's contact gets these properties from the application. A field mapped in the form editor (field → HubSpot → contact) uses that mapping; any field left unmapped falls back to this built-in list (`DEFAULT_CONTACT_MAP` in `_lib/applications.mjs`):
+
+| Form field | HubSpot contact property |
+|---|---|
+| Name | `firstname`, `lastname` |
+| Email, mobile | `email`, `mobilephone` |
+| Date of birth | `date_of_birth_` (YYYY-MM-DD) |
+| Gender | `gender` |
+| Pronouns | `preferred_pronouns` |
+| Home address | `address`, `city`, `state`, `zip` |
+| Country | `country` |
+| Home phone | `phone` |
+| High school, school year | `high_school`, `school_year` |
+
+Fields marked **sensitive** in the form (passport, health, criminal record, …) are never sent by default; map one in the editor if HubSpot should hold it. An address field can be mapped to an object `{ street, city, state, zip, country }`.
+
+Dropdown, radio and checkbox properties in HubSpot only accept their own option values, so each answer is matched to an option (by value, then label, ignoring case). An answer with no matching option is left out and listed under *dropped* on the application.
+
+The contact is updated whenever these properties change (step 2, a portal edit, a new mapping), in both `HUBSPOT_SYNC` modes. After changing mappings, run `backfill-contacts` (below) or **Retry sync** on an application to update existing contacts.
+
 ## Service API (for the portals and dashboard)
 
 Every call needs the header `x-apply-key: $APPLY_SERVICE_KEY`.
@@ -316,6 +338,7 @@ Every call needs the header `x-apply-key: $APPLY_SERVICE_KEY`.
 - `GET /api/service/submissions?form=<jotformFormId>&email=`: applications in Jotform submission shape. IDs look like `pda_<uuid>`, and `jotform_id` is the mirrored Jotform submission.
 - `GET|POST /api/service/submission/pda_<uuid>`: read, or apply a portal edit (`submission[qid]=…`, the same params as Jotform). Edits are mirrored to Jotform while the mirror is on.
 - `POST /api/service/resync {id}`: re-run the Jotform/HubSpot sync (the dashboard's "Retry sync").
+- `POST /api/service/backfill-contacts {since?}`: push the student's contact properties for every application (or those created since an ISO date) in the background function. Results are in the `apply-sync-background` function log.
 - `GET /api/file/<uuid>`: an uploaded file (the photo).
 
 ## Privacy and security

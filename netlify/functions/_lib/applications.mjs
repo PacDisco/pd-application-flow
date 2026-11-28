@@ -203,21 +203,91 @@ export const FEE_EMAIL_WINDOW_MS = 3 * 24 * 60 * 60 * 1000;
 const ok = (extra = {}) => ({ ok: true, at: new Date().toISOString(), ...extra });
 const fail = (err) => ({ ok: false, at: new Date().toISOString(), error: String(err?.message || err).slice(0, 500) });
 
-/** Contact / deal properties mapped in the form editor. */
-export function hubspotProps(schema, answers, target) {
+/**
+ * Built-in contact mapping for the student's own details. Used only for a
+ * field that has NO contact mapping in the form editor (a mapping set there
+ * always wins), so these reach HubSpot without anyone having to map them.
+ * Fields marked `sensitive` in the form (passport, health, …) are never sent
+ * by default — map one in the editor if HubSpot really should hold it.
+ * Property names are the existing ones in the Pacific Discovery portal.
+ */
+export const DEFAULT_CONTACT_MAP = {
+  name: { first: "firstname", last: "lastname" },
+  email: "email",
+  mobile: "mobilephone",
+  dob: "date_of_birth_",
+  gender: "gender",
+  pronouns: "preferred_pronouns",
+  homeAddress: { street: "address", city: "city", state: "state", zip: "zip" },
+  homeCountry: "country",
+  homePhone: "phone",
+  highSchool: "high_school",
+  schoolYear: "school_year",
+};
+
+/** Contact / deal properties: the form editor's mapping, else (contacts) the built-in default. */
+export function hubspotProps(schema, answers, target, { defaults = target === "contact" } = {}) {
   const props = {};
   for (const { field } of K.allFields(schema)) {
-    const map = field.hubspot?.[target];
+    let map = field.hubspot?.[target];
+    if (!map && defaults && !field.sensitive) map = DEFAULT_CONTACT_MAP[field.key];
     const v = answers[field.key];
     if (!map || v == null || v === "") continue;
     if (typeof map === "object" && field.type === "fullname") {
       if (map.first) props[map.first] = v.first || "";
       if (map.last) props[map.last] = v.last || "";
+    } else if (typeof map === "object" && field.type === "address") {
+      // Split the address into HubSpot's separate address properties.
+      const parts = {
+        street: [v.addr_line1, v.addr_line2].filter(Boolean).map((s) => String(s).trim()).join(", "),
+        city: v.city, state: v.state, zip: v.postal, country: v.country,
+      };
+      for (const [part, prop] of Object.entries(map)) if (prop && parts[part]) props[prop] = String(parts[part]).trim();
     } else if (typeof map === "string") {
       props[map] = field.type === "date" ? v : K.valueText(field, v);
     }
   }
   return props;
+}
+
+/** Stable fingerprint of the contact properties, so a change (step 2, a new mapping) is pushed once. */
+const propsSig = (props) => JSON.stringify(Object.keys(props).sort().map((k) => [k, props[k]]));
+
+/**
+ * Write the application's contact properties to the student's HubSpot
+ * contact when they differ from what was last pushed. Creates the contact
+ * (upsert by email) if there isn't one yet. Returns "ok", "unchanged" or throws.
+ */
+export async function pushContactProps(app, schema, { force = false } = {}) {
+  const props = { ...hubspotProps(schema, app.answers || {}, "contact"), company_tag: process.env.HUBSPOT_COMPANY_TAG || "Pacific Discovery" };
+  const sig = propsSig(props);
+  if (!force && app.hubspot_contact_id && app.sync?.hsContact?.ok && app.sync.hsContact.sig === sig) return "unchanged";
+  const c = await HS.upsertContact(app.email, props);
+  app.hubspot_contact_id = c.id;
+  await setSync(app.id, { hsContact: ok({ dropped: c.dropped, created: c.created, sig, fields: Object.keys(props).length }), hsError: undefined }, { hubspot_contact_id: c.id });
+  return "ok";
+}
+
+/**
+ * One-off backfill: push contact properties for every application that has
+ * reached step 1, oldest first. Run from the background function.
+ */
+export async function backfillContacts(schema, { since = null, log = console } = {}) {
+  const rows = await db().query(
+    `SELECT ${COLS} FROM applications WHERE step1_at IS NOT NULL ${since ? "AND created_at >= $1" : ""} ORDER BY created_at`,
+    since ? [since] : []);
+  const res = { total: rows.length, pushed: 0, unchanged: 0, failed: [] };
+  for (const app of rows) {
+    try {
+      const r = await pushContactProps(app, schema);
+      if (r === "ok") res.pushed += 1; else res.unchanged += 1;
+    } catch (err) {
+      log.error("[backfill contact]", app.id, err.message);
+      await setSync(app.id, { hsError: fail(err) }).catch(() => {});
+      res.failed.push({ id: app.id, email: app.email, error: String(err.message).slice(0, 200) });
+    }
+  }
+  return res;
 }
 
 /**
@@ -315,13 +385,10 @@ async function syncOnce(app, schema, log, { inline = false } = {}) {
   // makes it, and step 2 / payment find it).
   if (hsReady) {
     try {
-      if (!app.hubspot_contact_id || (app.step2_at && !s.hsStep2 && hubspotSyncOn())) {
-        const props = { ...hubspotProps(schema, answers, "contact"), company_tag: process.env.HUBSPOT_COMPANY_TAG || "Pacific Discovery" };
-        const c = await HS.upsertContact(app.email, props);
-        app.hubspot_contact_id = c.id;
-        await setSync(app.id, { hsContact: ok({ dropped: c.dropped, created: c.created }), hsError: undefined }, { hubspot_contact_id: c.id });
-        out.hsContact = "ok";
-      }
+      // Pushed whenever the mapped answers differ from the last push — step 2,
+      // a later edit, or a new mapping — in both HUBSPOT_SYNC modes.
+      const r = await pushContactProps(app, schema);
+      if (r === "ok") out.hsContact = "ok";
       if (hubspotSyncOn() && !app.hubspot_deal_id) {
         const deal = await createApplicantDeal(app, schema);
         app.hubspot_deal_id = deal.id;

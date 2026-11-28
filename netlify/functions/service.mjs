@@ -6,6 +6,7 @@
 //   GET  /api/service/submission/<pda_id>?form=step2
 //   POST /api/service/submission/<pda_id>     form-encoded submission[qid]=… (portal edits)
 //   POST /api/service/resync   { id }         re-run Jotform/HubSpot sync (dashboard)
+//   POST /api/service/backfill-contacts { since? }  push contact properties for all applications (background)
 //   POST /api/service/decision { id, outcome: "accepted"|"declined", by, message?, refund? }
 //                                             admissions decision (dashboard) — see _lib/decisions.mjs
 //   POST /api/service/extend-hold { id, days?, by }  hold an accepted place longer
@@ -86,6 +87,17 @@ export default async (req) => {
       const fromDeal = await syncFromDeals({ schema, ids: [id] }).catch((err) => ({ error: err.message }));
       const result = await A.syncApplication(id, { schema });
       return json({ ok: true, result, fromDeal, app: await A.byId(id) });
+    }
+    if (req.method === "POST" && route === "backfill-contacts") {
+      // Hands off to the background function (15-minute limit); results go to its log.
+      const b = await req.json().catch(() => ({}));
+      const base = (process.env.URL || process.env.APPLY_SITE_URL || "").replace(/\/+$/, "");
+      const res = await fetch(`${base}/.netlify/functions/apply-sync-background`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-apply-key": process.env.APPLY_SERVICE_KEY },
+        body: JSON.stringify({ backfill: true, since: b.since || null }),
+      });
+      return json({ ok: res.status === 202 || res.ok, status: res.status, note: "Running in the background — see the apply-sync-background function log for the result." });
     }
     if (req.method === "POST" && route === "resend-acceptance") {
       const b = await req.json();
