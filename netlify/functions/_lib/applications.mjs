@@ -92,9 +92,21 @@ export async function createFromStep1({ schema, rev, clean, attribution, ip, use
   return { app: rows[0], token };
 }
 
+/** Save the "how you plan to pay" answer (between step 1 and step 2) on the application. */
+export async function saveFunding(app, { sources, plan, tuition }) {
+  const funding = { sources, plan, tuition: tuition ?? null, at: new Date().toISOString() };
+  const rows = await db().query(
+    `UPDATE applications SET answers = $2, updated_at = now() WHERE id = $1 RETURNING ${COLS}`,
+    [app.id, JSON.stringify({ ...(app.answers || {}), funding })],
+  );
+  return rows[0];
+}
+
 export async function saveStep2(app, { schema, rev, clean }) {
   // Step-1 answers win for identity fields — step 2 never re-asks them.
+  // The funding answer (saved between the two steps) is carried over too.
   const answers = K.computeDerived(schema, { ...clean, ...pickStep(schema, "step1", app.answers) });
+  if (app.answers?.funding) answers.funding = app.answers.funding;
   const { jf1, jf2 } = jotformShapes(schema, answers);
   const rows = await db().query(
     `UPDATE applications SET answers = $2, form_rev = $3, jf_step1 = $4, jf_step2 = $5,

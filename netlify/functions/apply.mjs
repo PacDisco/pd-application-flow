@@ -3,6 +3,7 @@
 //   GET  /api/apply/schema                    published form (fields, programs, terms, fee)
 //   POST /api/apply/start      { values, hp }  step 1 → { token, status }
 //   GET  /api/apply/status?token=&session_id=  where this applicant is up to
+//   POST /api/apply/funding    { token, values: { sources, plan } }  cost + how they plan to pay
 //   POST /api/apply/step2      { token, values }
 //   POST /api/apply/upload     multipart: token, field, file → { id, name, size, type }
 //   POST /api/apply/interview  { token, booking }
@@ -22,6 +23,7 @@ import { createAppFeeCheckout, getCheckoutSession } from "./_lib/stripe.mjs";
 import { dealPaid } from "./_lib/deal-paid.mjs";
 import { publishedTermsOrNull } from "./_lib/terms.mjs";
 import * as TK from "../../public/terms-kit.mjs";
+import { fundingSettings, validateFunding } from "../../public/funding-kit.mjs";
 import { trackApplication, cleanEventId, feeEventId } from "./_lib/tracking.mjs";
 
 export const config = { path: "/api/apply/*" };
@@ -35,6 +37,7 @@ export default async (req, context) => {
     if (req.method === "GET" && route === "schema") return await getSchema();
     if (req.method === "GET" && route === "status") return await status(url);
     if (req.method === "POST" && route === "start") return await start(req, context);
+    if (req.method === "POST" && route === "funding") return await funding(req);
     if (req.method === "POST" && route === "step2") return await step2(req);
     if (req.method === "POST" && route === "upload") return await upload(req);
     if (req.method === "POST" && route === "interview") return await interview(req);
@@ -89,9 +92,21 @@ export function fallbackOn(schema) {
   return schema?.settings?.interviewFallback !== false;
 }
 
+/** The cost / how-you'll-pay screen after step 1 (on unless switched off in settings.funding). */
+export function fundingOn(schema) {
+  return fundingSettings(schema).enabled;
+}
+
+/** Tuition for the chosen program: the price in Programs & dates, else the price saved at step 1. */
+export function tuitionFor(app, schema) {
+  const p = K.programByName(schema, app.program);
+  const n = Number(p?.price ?? app.deal_amount);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
 function nextStep(app, schema) {
   if (app.paid_at) return "done";
-  if (!app.step2_at) return "step2";
+  if (!app.step2_at) return fundingOn(schema) && !app.answers?.funding ? "funding" : "step2";
   if (!interviewCleared(app, schema)) return "interview";
   return "payment";
 }
@@ -105,6 +120,8 @@ function statusBody(app, schema) {
     mobile: app.answers?.mobile || null, // so step 2 can check parents' numbers differ
     program: app.program,
     term: app.term,
+    tuition: tuitionFor(app, schema),
+    funding: app.answers?.funding ? { sources: app.answers.funding.sources || [], plan: app.answers.funding.plan || null } : null,
     interview: app.interview_at ? { at: app.interview_at, label: app.interview?.label || null } : null,
     interviewNeeded: !app.interview_at && !!app.interview?.fallback, // admissions will arrange it
     returning: !app.paid_at && !!app.interview?.reused, // used their previous full application
@@ -199,6 +216,21 @@ async function start(req, context) {
     trackApplication("application_start", app, { eventId: cleanEventId(body.eventId), ip, userAgent }),
   ]);
   return json({ token, status: statusBody(app, schema) });
+}
+
+// ── cost + how they plan to pay ────────────────────────────────────────────
+
+async function funding(req) {
+  const body = await readJson(req);
+  const app = await A.byToken(body.token);
+  if (!app) throw bad("We couldn't find that application. Please start again.", 404);
+  const { schema } = await publishedSchema();
+  // Already past this point (step 2 sent) — nothing to change.
+  if (app.step2_at) return json({ status: statusBody(app, schema), already: true });
+  const res = validateFunding(schema, body.values || {});
+  if (!res.ok) return json({ error: "Please check the highlighted fields.", errors: res.errors }, 422);
+  const updated = await A.saveFunding(app, { ...res.value, tuition: tuitionFor(app, schema) });
+  return json({ status: statusBody(updated, schema) });
 }
 
 // ── step 2 ─────────────────────────────────────────────────────────────────

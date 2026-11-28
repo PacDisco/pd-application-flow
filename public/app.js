@@ -1,5 +1,6 @@
 // pd-apply — the four-step application flow.
 //   step1      short form (identity, program, term) → creates the application
+//   funding    program cost + how they plan to pay (shown under "Step 2")
 //   step2      the full application
 //   interview  HubSpot meeting scheduler (prefilled); booking advances the flow
 //   payment    $250 application fee + 3.5% card fee via Stripe Checkout
@@ -8,6 +9,7 @@
 
 import { renderStep, FORM_CSS, esc, safeHtml } from '/form-kit.mjs';
 import { feePolicyText } from '/terms-kit.mjs';
+import { fundingSettings, fundingForm } from '/funding-kit.mjs';
 
 const TOKEN_KEY = 'pd-apply-token';
 const ATTR_KEY = 'pd-apply-attribution';
@@ -55,7 +57,7 @@ function money(n) {
 
 function setProgress(step) {
   const order = ['step1', 'step2', 'interview', 'payment', 'done'];
-  const at = order.indexOf(step);
+  const at = order.indexOf(step === 'funding' ? 'step2' : step);
   document.querySelectorAll('#steps li').forEach((li) => {
     const i = order.indexOf(li.dataset.step);
     li.dataset.state = i < at ? 'done' : i === at ? 'current' : 'todo';
@@ -206,6 +208,7 @@ function route(attr = captureAttribution(new URL(location.href))) {
   const step = S.status?.step || 'step1';
   setProgress(step);
   if (step === 'step1') return showStep1(attr);
+  if (step === 'funding') return showFunding();
   if (step === 'step2') return showStep2();
   if (step === 'interview') return showInterview();
   if (step === 'payment') return showPayment();
@@ -263,6 +266,50 @@ function showStep1(attr) {
       if (!S.preview) store.set(TOKEN_KEY, out.token);
       S.status = out.status;
       track('application_start', programData(), { eventId });
+      route();
+      focusTop();
+    } catch (err) {
+      busy(btn, false);
+      if (err.errors) S.form.setErrors(err.errors);
+      say('bad', esc(err.message));
+      S.form.focusFirstError();
+    }
+  });
+  notifyParent();
+}
+
+// ── program cost + how they plan to pay ──────────────────────────────────────
+function showFunding() {
+  const f = fundingSettings(S.schema);
+  const st = S.status || {};
+  const tuition = st.tuition;
+  view.innerHTML = `
+    ${helloLine()}
+    <h1 class="serif">${esc(f.title)}</h1>
+    <p class="lead">${esc(f.body)}</p>
+    <div class="cost" role="group" aria-label="${esc(f.tuitionLabel)}">
+      <span class="cost__label">${esc(f.tuitionLabel)}${st.program ? ` · ${esc(st.program)}` : ''}</span>
+      <span class="cost__amount">${tuition ? esc(new Intl.NumberFormat('en-US', { style: 'currency', currency: (S.schema?.settings?.currency || 'usd').toUpperCase(), maximumFractionDigits: Number.isInteger(tuition) ? 0 : 2 }).format(tuition)) : 'Our admissions team will confirm the tuition with you.'}</span>
+    </div>
+    <form id="f" novalidate>
+      <div id="fields"></div>
+      <div class="actions"><span class="small">Next: the full application.</span><button class="btn btn--primary" type="submit">${esc(f.submitLabel)} →</button></div>
+    </form>`;
+  wireNotMe();
+  S.form = renderStep($('#fields'), fundingForm(S.schema), 'funding', {
+    values: st.funding ? { sources: st.funding.sources, plan: st.funding.plan } : {},
+    onChange: notifyParent,
+  });
+  $('#f').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    say('', '');
+    const res = S.form.validate();
+    if (!res.ok) { say('bad', 'Please check the highlighted fields.'); S.form.focusFirstError(); return; }
+    const btn = e.submitter || $('#f button[type=submit]');
+    busy(btn, true, 'Saving…');
+    try {
+      const out = await api('funding', { method: 'POST', body: { token: S.token, values: S.form.values() } });
+      S.status = out.status;
       route();
       focusTop();
     } catch (err) {
@@ -560,6 +607,8 @@ function previewStatus(step) {
     firstName: s1.name?.first || 'Test', lastName: s1.name?.last || 'Applicant',
     email: s1.email || 'preview.student@example.com', mobile: s1.mobile || { cc: '1', number: '303 555 0100' },
     program: s1.program, term: s1.term,
+    tuition: (S.schema.programs.find((p) => p.name === s1.program) || {}).price || null,
+    funding: null,
     interview: step === 'payment' || step === 'done' ? { label: 'Tuesday, 9:00 AM (preview)' } : null,
     interviewNeeded: false, paid: step === 'done', fee: S.schema.fee,
   };
@@ -575,7 +624,8 @@ function previewGo(step) {
 function previewApi(path, body, form) {
   const route_ = path.split('?')[0];
   const ok = (o) => Promise.resolve(o);
-  if (route_ === 'start') { S.prefill.step1 = body?.values; return ok({ token: 'preview', status: previewStatus('step2') }); }
+  if (route_ === 'start') { S.prefill.step1 = body?.values; return ok({ token: 'preview', status: previewStatus(fundingSettings(S.schema).enabled ? 'funding' : 'step2') }); }
+  if (route_ === 'funding') return ok({ status: previewStatus('step2') });
   if (route_ === 'step2') return ok({ status: previewStatus('interview') });
   if (route_ === 'upload') { const f = form?.get?.('file'); return ok({ id: 'preview', name: f?.name || 'photo.jpg', size: f?.size || 0, type: f?.type || 'image/jpeg' }); }
   if (route_ === 'interview') {
@@ -594,6 +644,7 @@ function startPreview(url) {
   bar.innerHTML = `<strong>Preview mode</strong> — nothing is saved or sent (no HubSpot, Jotform, email or payment).
     <span class="pvbar__jump">Jump to:
       <button type="button" data-go="step1">1 · About you</button>
+      <button type="button" data-go="funding">Cost &amp; paying</button>
       <button type="button" data-go="step2">2 · Application</button>
       <button type="button" data-go="interview">3 · Interview</button>
       <button type="button" data-go="payment">4 · Fee</button>
@@ -608,6 +659,6 @@ function startPreview(url) {
     previewGo(S.status?.step || 'step1');
   });
   const start = url.searchParams.get('step');
-  S.status = previewStatus(['step1', 'step2', 'interview', 'payment', 'done'].includes(start) ? start : 'step1');
+  S.status = previewStatus(['step1', 'funding', 'step2', 'interview', 'payment', 'done'].includes(start) ? start : 'step1');
   route();
 }
