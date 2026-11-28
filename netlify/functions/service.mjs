@@ -6,6 +6,8 @@
 //   GET  /api/service/submission/<pda_id>?form=step2
 //   POST /api/service/submission/<pda_id>     form-encoded submission[qid]=… (portal edits)
 //   POST /api/service/resync   { id }         re-run Jotform/HubSpot sync (dashboard)
+//   GET  /api/service/email-metrics?since=YYYY-MM-DD&until=  sent / opened / clicked / next step, per email
+//   GET  /api/service/email-history?id=<application id>     every tracked email for one application
 //   POST /api/service/backfill-contacts { since? }  push contact properties for all applications (background)
 //   POST /api/service/decision { id, outcome: "accepted"|"declined", by, message?, refund? }
 //                                             admissions decision (dashboard) — see _lib/decisions.mjs
@@ -22,6 +24,7 @@
 //   POST /api/service/plan-link { dealId, email }    the student portal: a personal link to manage it
 
 import { db, publishedSchema } from "./_lib/db.mjs";
+import * as ET from "./_lib/email-tracking.mjs";
 import { serviceOk, json, errorResponse, fileUrl } from "./_lib/http.mjs";
 import * as K from "../../public/form-kit.mjs";
 import * as A from "./_lib/applications.mjs";
@@ -88,6 +91,15 @@ export default async (req) => {
       const fromDeal = await syncFromDeals({ schema, ids: [id] }).catch((err) => ({ error: err.message }));
       const result = await A.syncApplication(id, { schema });
       return json({ ok: true, result, fromDeal, app: await A.byId(id) });
+    }
+    if (req.method === "GET" && route === "email-metrics") {
+      const day = (v) => (/^\d{4}-\d{2}-\d{2}$/.test(String(v || "")) ? v : null);
+      return json({ metrics: await ET.emailMetrics({ since: day(url.searchParams.get("since")), until: day(url.searchParams.get("until")) }) });
+    }
+    if (req.method === "GET" && route === "email-history") {
+      const id = String(url.searchParams.get("id") || "");
+      if (!/^[0-9a-f-]{36}$/i.test(id)) return json({ error: "Bad id" }, 400);
+      return json({ emails: await ET.emailHistory(id) });
     }
     if (req.method === "POST" && route === "backfill-contacts") {
       // Hands off to the background function (15-minute limit); results go to its log.

@@ -10,6 +10,7 @@
 //   DASHBOARD_URL            optional, default https://dashboard.pacificdiscovery.org
 
 import nodemailer from "nodemailer";
+import * as ET from "./email-tracking.mjs";
 import * as K from "../../../public/form-kit.mjs";
 import * as P from "../../../public/plans-kit.mjs";
 
@@ -35,6 +36,22 @@ function transport() {
     });
   }
   return _transport;
+}
+
+/**
+ * Send a family email with open/click tracking (_lib/email-tracking.mjs).
+ * The tracked HTML only goes to the family; callers keep the untracked copy
+ * (that's what gets logged on HubSpot timelines).
+ */
+async function deliverFamily(kind, app, msg, recipients) {
+  const t = await ET.prepare(kind, app, { subject: msg.subject, html: msg.html, recipients });
+  try {
+    await transport().sendMail({ ...msg, html: t.html });
+  } catch (err) {
+    await ET.discard(t.sendId);
+    throw err;
+  }
+  return t.sendId;
 }
 
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -253,7 +270,7 @@ export async function sendFeeConfirmation(app, schema, terms) {
   if (!to.length) throw new Error("No valid recipient email");
   const { subject, text, html } = feeConfirmationContent(app, schema, terms);
   const { from, replyTo } = applicantFrom();
-  await transport().sendMail({ from, to: to.join(", "), replyTo, subject, text, html });
+  await deliverFamily("feeConfirmation", app, { from, to: to.join(", "), replyTo, subject, text, html }, to.length);
   return { to, from, subject, text, html };
 }
 
@@ -318,7 +335,7 @@ export async function sendFeeReminder(app, schema, stage, opts) {
   if (!to.length) throw new Error("No valid recipient email");
   const { subject, text, html } = feeReminderContent(app, schema, stage, opts);
   const { from, replyTo } = applicantFrom();
-  await transport().sendMail({ from, to: to.join(", "), replyTo, subject, text, html });
+  await deliverFamily(`feeReminder${stage}`, app, { from, to: to.join(", "), replyTo, subject, text, html }, to.length);
   return { to, from, subject, text, html };
 }
 
@@ -384,7 +401,7 @@ export async function sendStartReminder(app, schema, stage, opts) {
   if (!to.length) throw new Error("No valid recipient email");
   const { subject, text, html } = startReminderContent(app, schema, stage, opts);
   const { from, replyTo } = applicantFrom();
-  await transport().sendMail({ from, to: to.join(", "), replyTo, subject, text, html });
+  await deliverFamily(`startReminder${stage}`, app, { from, to: to.join(", "), replyTo, subject, text, html }, to.length);
   return { to, from, subject, text, html };
 }
 
@@ -413,7 +430,7 @@ export async function sendDeclined(app, schema, opts) {
   if (!to.length) throw new Error("No valid recipient email");
   const { subject, text, html } = declinedContent(app, schema, opts);
   const { from, replyTo } = applicantFrom();
-  await transport().sendMail({ from, to: to.join(", "), replyTo, subject, text, html });
+  await deliverFamily("declined", app, { from, to: to.join(", "), replyTo, subject, text, html }, to.length);
   return { to, from, subject, text, html };
 }
 
@@ -476,7 +493,7 @@ export async function sendAccepted(app, schema, opts) {
   if (!to.length) throw new Error("No valid recipient email");
   const { subject, text, html } = acceptedContent(app, schema, opts);
   const { from, replyTo } = applicantFrom();
-  await transport().sendMail({ from, to: to.join(", "), replyTo, subject, text, html });
+  await deliverFamily("accepted", app, { from, to: to.join(", "), replyTo, subject, text, html }, to.length);
   return { to, from, subject, text, html };
 }
 
@@ -522,7 +539,7 @@ export async function sendEnrolled(app, schema, opts) {
   if (!to.length) throw new Error("No valid recipient email");
   const { subject, text, html } = enrolledContent(app, schema, opts);
   const { from, replyTo } = applicantFrom();
-  await transport().sendMail({ from, to: to.join(", "), replyTo, subject, text, html });
+  await deliverFamily("enrolled", app, { from, to: to.join(", "), replyTo, subject, text, html }, to.length);
   return { to, from, subject, text, html };
 }
 
@@ -569,7 +586,7 @@ export async function sendFamily(app, schema, key, vars, opts) {
   if (!to.length) throw new Error("No valid recipient email");
   const { subject, text, html } = familyMessage(app, schema, key, vars, opts);
   const { from, replyTo } = applicantFrom();
-  await transport().sendMail({ from, to: to.join(", "), replyTo, subject, text, html });
+  await deliverFamily(key, app, { from, to: to.join(", "), replyTo, subject, text, html }, to.length);
   return { to, from, subject, text, html };
 }
 

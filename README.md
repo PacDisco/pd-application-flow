@@ -403,6 +403,17 @@ Off until switched on in the dashboard (Fee, interview & text → Reminders, the
 
 Tests: `node test/reminders.test.mjs` (needs `TEST_PG_URL`, included in `npm run test:flow`).
 
+## Email metrics (opens, clicks, next step)
+
+Every email to a family (fee confirmation, fee and "finish your application" reminders, accepted, declined, enrolled, and the payment emails) is tracked by pd-apply itself, because Gmail SMTP tracks nothing (`_lib/email-tracking.mjs`, endpoint `netlify/functions/email-track.mjs`):
+
+- **Opens:** a 1×1 pixel, `/api/e/o/<send>.gif`.
+- **Clicks:** every https link goes through `/api/e/c/<send>?u=…&s=…`. The link is HMAC-signed with `EMAIL_TRACKING_SECRET` (falls back to `APPLY_SERVICE_KEY`), so the redirect can't be abused. Personal login tokens are stripped from stored URLs.
+- **Storage:** tables `email_sends` and `email_events`, created on first use (also in `scripts/MIGRATION-email-tracking.sql`). Admissions-only alerts aren't tracked. The copy logged on HubSpot timelines is untracked, so staff viewing it don't count as opens.
+- **Read it:** `GET /api/service/email-metrics?since=YYYY-MM-DD&until=` returns, per email, sent / opened / clicked (unique per email), open rate, click rate, click-to-open, and for reminders **next step**: how many applications finished (start reminders) or paid the fee (fee reminders) within 7 days of the email. `GET /api/service/email-history?id=<application id>` lists every tracked email for one application.
+
+How to read it: **opens are approximate.** Apple Mail loads the pixel for every email it receives, and some clients block images, so treat open rate as a trend. **Clicks are reliable**: hits in the first 20 seconds after sending (security scanners) are flagged `bot` and left out. **Next step** is the number that matters. One email goes to the student and parents together, so the numbers are per email, not per person.
+
 ## HubSpot activity
 
 Every email sent to a family (fee confirmation, the four fee reminders, and the later acceptance / payment emails) is logged as an outgoing email on the **student's and each parent's contact timeline and on the deal** (`_lib/email-log.mjs` → CRM Emails object, association types 198 contact / 210 deal). Reminder links are logins, so the logged copy has the personal link replaced with the plain site address.
