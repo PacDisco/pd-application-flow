@@ -6,6 +6,7 @@
 //   GET  /api/service/submission/<pda_id>?form=step2
 //   POST /api/service/submission/<pda_id>     form-encoded submission[qid]=… (portal edits)
 //   POST /api/service/resync   { id }         re-run Jotform/HubSpot sync (dashboard)
+//   POST /api/service/close-withdrawn { id }          withdrawn in the dashboard → close the HubSpot deal now
 //   GET  /api/service/email-metrics?since=YYYY-MM-DD&until=  sent / opened / clicked / next step, per email
 //   GET  /api/service/email-history?id=<application id>     every tracked email for one application
 //   POST /api/service/backfill-contacts { since? }  push contact properties for all applications (background)
@@ -25,6 +26,7 @@
 
 import { db, publishedSchema } from "./_lib/db.mjs";
 import * as ET from "./_lib/email-tracking.mjs";
+import { closeWithdrawnDeals } from "./_lib/deal-close.mjs";
 import { serviceOk, json, errorResponse, fileUrl } from "./_lib/http.mjs";
 import * as K from "../../public/form-kit.mjs";
 import * as A from "./_lib/applications.mjs";
@@ -91,6 +93,13 @@ export default async (req) => {
       const fromDeal = await syncFromDeals({ schema, ids: [id] }).catch((err) => ({ error: err.message }));
       const result = await A.syncApplication(id, { schema });
       return json({ ok: true, result, fromDeal, app: await A.byId(id) });
+    }
+    if (req.method === "POST" && route === "close-withdrawn") {
+      // The dashboard's "Mark withdrawn": close the deal now instead of at the next hourly run.
+      const { id } = await req.json().catch(() => ({}));
+      if (!/^[0-9a-f-]{36}$/i.test(String(id || ""))) return json({ error: "Bad id" }, 400);
+      const result = await closeWithdrawnDeals({ ids: [id], limit: 1 });
+      return json({ ok: true, result, app: await A.byId(id) });
     }
     if (req.method === "GET" && route === "email-metrics") {
       const day = (v) => (/^\d{4}-\d{2}-\d{2}$/.test(String(v || "")) ? v : null);

@@ -49,15 +49,16 @@ export function closeTarget(pipeline, currentStageId, { deposit = false } = {}) 
   return { stage };
 }
 
-/** One pass. Returns a summary. */
-export async function closeWithdrawnDeals({ log = console, limit = MAX_PER_RUN } = {}) {
+/** One pass (or just `ids`, e.g. straight after the dashboard's Withdraw). Returns a summary. */
+export async function closeWithdrawnDeals({ log = console, limit = MAX_PER_RUN, ids = null } = {}) {
   const out = { checked: 0, closed: 0, skipped: 0, failed: 0 };
   if (!(process.env.HUBSPOT_TOKEN || process.env.HUBSPOT_API_KEY || process.env.HUBSPOT_PRIVATE_APP_TOKEN)) { out.off = true; return out; }
   const rows = await db().query(
     `SELECT id, email, hubspot_deal_id, enrolment, sync FROM applications
       WHERE status = 'withdrawn' AND hubspot_deal_id IS NOT NULL
         AND NOT (COALESCE(sync, '{}'::jsonb) ? 'hsLost')
-      ORDER BY updated_at DESC LIMIT $1`, [limit]);
+        AND ($2::uuid[] IS NULL OR id = ANY($2::uuid[]))
+      ORDER BY updated_at DESC LIMIT $1`, [limit, ids && ids.length ? ids : null]);
   if (!rows.length) return out;
   try { await HS.checkPortal(); } catch (err) { log.error("[close-withdrawn] portal:", err.message); out.error = err.message; return out; }
   const pipes = await HS.dealPipelines();
