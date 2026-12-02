@@ -237,9 +237,45 @@ export const DEFAULT_CONTACT_MAP = {
   schoolYear: "school_year",
 };
 
+/**
+ * Program, travel term and WhatsApp number on the contact (the deal holds the
+ * program too, but admissions views, lists and filters work on contacts):
+ *   program → PD Program Interest (pd_program_interest)
+ *   term    → My interest is for (my_interest_is_for, "Spring 2027"),
+ *             PD Travel Season + PD Travel Year
+ *   mobile  → WhatsApp Phone Number (hs_whatsapp_phone_number, +15551234567)
+ * The latest application wins. A form-editor mapping on any of these fields
+ * still overrides this.
+ */
+export const ENROLMENT_CONTACT_PROPS = {
+  program: "pd_program_interest", term: "my_interest_is_for",
+  season: "pd_travel_season", year: "pd_travel_year", whatsapp: "hs_whatsapp_phone_number",
+};
+
+/** { cc, number } or "+1 805…" → "+1805…" (E.164-ish), "" if there aren't enough digits. */
+export function whatsappNumber(v) {
+  const text = typeof v === "object" && v ? K.phoneText(v) : String(v || "");
+  const digits = text.replace(/\D/g, "");
+  return digits.length >= 8 && /^\s*\+/.test(text) ? `+${digits}` : "";
+}
+
+export function enrolmentContactProps(schema, answers) {
+  const a = answers || {};
+  const f = K.enrolmentFacts(schema, a);
+  const P = ENROLMENT_CONTACT_PROPS;
+  const out = {};
+  if (f.program) out[P.program] = f.program;
+  if (a.term) out[P.term] = String(a.term);
+  if (f.season) out[P.season] = f.season;
+  if (f.year) out[P.year] = String(f.year);
+  const wa = whatsappNumber(a.mobile);
+  if (wa) out[P.whatsapp] = wa;
+  return out;
+}
+
 /** Contact / deal properties: the form editor's mapping, else (contacts) the built-in default. */
 export function hubspotProps(schema, answers, target, { defaults = target === "contact" } = {}) {
-  const props = {};
+  const props = target === "contact" && defaults ? enrolmentContactProps(schema, answers) : {};
   for (const { field } of K.allFields(schema)) {
     let map = field.hubspot?.[target];
     if (!map && defaults && !field.sensitive) map = DEFAULT_CONTACT_MAP[field.key];

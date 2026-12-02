@@ -325,6 +325,13 @@ The student's contact gets these properties from the application. A field mapped
 | Country | `country` |
 | Home phone | `phone` |
 | High school, school year | `high_school`, `school_year` |
+| Program | `pd_program_interest` (PD Program Interest) |
+| When are you traveling? | `my_interest_is_for` ("Spring 2027"), `pd_travel_season`, `pd_travel_year`  |
+| Mobile | also `hs_whatsapp_phone_number` (+15551234567) |
+
+**New programs, terms and years are added to HubSpot automatically.** When `pd_program_interest`, `my_interest_is_for` or `pd_travel_year` gets a value that isn't an option yet, the sync adds the option to the property (keeping every existing one) and then writes the contact. Only those three properties, and only sensible shapes (a term must look like "Spring 2029", a year like "2029"). This needs the private-app scope **`crm.schemas.contacts.write`**; without it the value is dropped and listed under *dropped* on the application with HubSpot's message. `pd_travel_season` is not extended (Spring/Summer/Fall already cover it).
+
+The quiz also fills `my_interest_is_for` (from "When are you looking to travel?"; "Not sure yet" → "Sometime in the future") and `hs_whatsapp_phone_number`.
 
 Fields marked **sensitive** in the form (passport, health, criminal record, …) are never sent by default; map one in the editor if HubSpot should hold it. An address field can be mapped to an object `{ street, city, state, zip, country }`.
 

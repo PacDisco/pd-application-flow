@@ -40,6 +40,21 @@ async function setSync(id, patch, contactId) {
   await db().query(`UPDATE quiz_responses SET sync = sync || $2::jsonb, hubspot_contact_id = COALESCE($3, hubspot_contact_id) WHERE id = $1`, [id, JSON.stringify(patch), contactId || null]);
 }
 
+/**
+ * Contact properties the quiz fills besides its own mappings:
+ * "When are you looking to travel?" → My interest is for (my_interest_is_for;
+ * "Not sure yet" → "Sometime in the future") and the phone → WhatsApp number.
+ */
+export function quizExtraContactProps(answers = {}) {
+  const out = {};
+  const when = String(answers.travelWhen || "").trim();
+  if (when) out.my_interest_is_for = /^not sure/i.test(when) ? "Sometime in the future" : when;
+  const text = answers.mobile ? K.phoneText(answers.mobile) : "";
+  const digits = text.replace(/\D/g, "");
+  if (digits.length >= 8 && text.startsWith("+")) out.hs_whatsapp_phone_number = `+${digits}`;
+  return out;
+}
+
 const hsReady = () => !!(process.env.HUBSPOT_TOKEN || process.env.HUBSPOT_API_KEY || process.env.HUBSPOT_PRIVATE_APP_TOKEN);
 
 export async function syncQuiz(id, { schema, inline = false, force = false } = {}) {
@@ -63,7 +78,7 @@ export async function syncQuiz(id, { schema, inline = false, force = false } = {
       fields: { email: r.email, firstname: r.first_name || "", lastname: r.last_name || "" },
       attr: r.attribution || {}, ip: r.ip, conversion: "Gap year quiz", waitMs: inline ? 6000 : 30000,
       alreadySubmitted: !!r.sync?.form?.ok, resetLeadStatus: true,
-      extraProps: { ...Q.quizContactProps(sc, answers, r.archetype, { date: new Date(r.created_at).toISOString().slice(0, 10) }), lifecyclestage: "lead", ...(phone ? { phone } : {}), company_tag: process.env.HUBSPOT_COMPANY_TAG || "Pacific Discovery" },
+      extraProps: { ...Q.quizContactProps(sc, answers, r.archetype, { date: new Date(r.created_at).toISOString().slice(0, 10) }), ...quizExtraContactProps(answers), lifecyclestage: "lead", ...(phone ? { phone } : {}), company_tag: process.env.HUBSPOT_COMPANY_TAG || "Pacific Discovery" },
     });
     await setSync(r.id, {
       form: { ok: out.formOk, error: out.formError || undefined, at: new Date().toISOString() },

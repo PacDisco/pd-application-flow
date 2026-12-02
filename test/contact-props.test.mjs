@@ -90,4 +90,70 @@ await t("dropdown values are matched to HubSpot options; misses are reported, no
   } finally { globalThis.fetch = realFetch; }
 });
 
+await t("program, travel term and WhatsApp go on the contact", () => {
+  const prog = schema.programs.find((p) => p.active).name;
+  const p = hubspotProps(schema, { ...answers, program: prog, term: "Spring 2027" }, "contact");
+  assert.equal(p.pd_program_interest, prog);
+  assert.equal(p.my_interest_is_for, "Spring 2027");
+  assert.equal(p.pd_travel_season, "Spring");
+  assert.equal(p.pd_travel_year, "2027");
+  assert.equal(p.hs_whatsapp_phone_number, "+14155550100");
+  assert.equal(p.mobilephone, "+1 4155550100");
+  assert.equal(hubspotProps(schema, { ...answers, program: prog, term: "Spring 2027" }, "deal").pd_travel_season, undefined);
+});
+
+await t("new programs / terms / years are added as HubSpot options; other fields aren't", async () => {
+  const defs = {
+    pd_program_interest: [{ value: "Hawaii Mini Semester", label: "Hawaii Mini Semester", displayOrder: 0 }],
+    my_interest_is_for: [{ value: "Spring 2027", label: "Spring 2027", displayOrder: 4 }],
+    pd_travel_year: [{ value: "2028", label: "2028", displayOrder: 1 }],
+    gender: [{ value: "Female", label: "Female" }],
+  };
+  const patches = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const name = String(url).split("/").pop();
+    if (init.method === "PATCH") {
+      const body = JSON.parse(init.body);
+      patches.push({ name, options: body.options });
+      defs[name] = body.options;
+      return new Response(JSON.stringify({ name, options: body.options }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ name, options: defs[name] || [] }), { status: 200 });
+  };
+  try {
+    const r = await HS.fitEnumerations("contacts", {
+      pd_program_interest: "Morocco Mini Semester", my_interest_is_for: "Spring 2029", pd_travel_year: "2029",
+      gender: "Prefer to self-describe",
+    });
+    assert.equal(r.props.pd_program_interest, "Morocco Mini Semester");
+    assert.equal(r.props.my_interest_is_for, "Spring 2029");
+    assert.equal(r.props.pd_travel_year, "2029");
+    assert.equal(r.props.gender, undefined, "gender is not auto-extended");
+    assert.equal(r.added.length, 3);
+    const term = patches.find((p) => p.name === "my_interest_is_for");
+    assert.equal(term.options.length, 2, "existing options kept");
+    assert.equal(term.options[1].displayOrder, 5);
+    // Already added → matched, no second PATCH.
+    const before = patches.length;
+    const again = await HS.fitEnumerations("contacts", { my_interest_is_for: "Spring 2029" });
+    assert.equal(again.props.my_interest_is_for, "Spring 2029");
+    assert.equal(patches.length, before);
+    // Bad shapes are dropped, never added.
+    const bad = await HS.fitEnumerations("contacts", { my_interest_is_for: "next spring maybe", pd_travel_year: "29" });
+    assert.equal(bad.props.my_interest_is_for, undefined);
+    assert.equal(bad.props.pd_travel_year, undefined);
+    assert.equal(patches.length, before);
+  } finally { globalThis.fetch = realFetch; }
+});
+
+await t("quiz: travel answer and WhatsApp go on the contact", async () => {
+  process.env.DATABASE_URL ||= "postgres://x:y@localhost/z";
+  const { quizExtraContactProps } = await import("../netlify/functions/_lib/quiz.mjs");
+  assert.deepEqual(quizExtraContactProps({ travelWhen: "Fall 2027", mobile: { cc: "1", number: "805 721 2422" } }),
+    { my_interest_is_for: "Fall 2027", hs_whatsapp_phone_number: "+18057212422" });
+  assert.equal(quizExtraContactProps({ travelWhen: "Not sure yet" }).my_interest_is_for, "Sometime in the future");
+  assert.deepEqual(quizExtraContactProps({}), {});
+});
+
 console.log(`\n${passed} contact-property tests passed`);

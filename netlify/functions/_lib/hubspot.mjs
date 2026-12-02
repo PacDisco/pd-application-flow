@@ -1,6 +1,7 @@
 // Minimal HubSpot client for the application flow.
 // Env: HUBSPOT_TOKEN (private app; needs crm.objects.contacts.read/write,
-//      crm.objects.deals.read/write, crm.schemas.deals.read).
+//      crm.objects.deals.read/write, crm.schemas.deals.read; and
+//      crm.schemas.contacts.write to add new program/term/year dropdown options).
 //
 // Property writes are resilient: if HubSpot rejects a property (renamed,
 // deleted, wrong enumeration value) the call is retried WITHOUT it and the
@@ -129,9 +130,40 @@ export async function findContactByEmail(email) {
  * sent as-is and withPropRetry still protects the write.
  */
 const PLAIN_TEXT = new Set(["email", "firstname", "lastname", "mobilephone", "phone", "address", "city", "state", "zip"]);
+
+/**
+ * Dropdowns that grow with the program list. When a value isn't an option
+ * yet (a new program, a new term or year), the option is ADDED to the
+ * HubSpot property instead of the value being dropped. Only these
+ * properties, and only values of the expected shape, so a typo elsewhere
+ * can't fill a dropdown with junk. Needs the private app scope
+ * crm.schemas.contacts.write; without it the value is dropped and reported.
+ */
+export const AUTO_OPTIONS = {
+  contacts: {
+    pd_program_interest: (v) => /^[\p{L}\p{N}][\p{L}\p{N} &'()\-–,.\/]{2,99}$/u.test(v),
+    my_interest_is_for: (v) => /^(Spring|Summer|Fall) 20\d\d$/.test(v),
+    pd_travel_year: (v) => /^20\d\d$/.test(v),
+  },
+};
+
+/** Add one option to an enumeration property (keeps every existing option). */
+export async function addPropertyOption(objectType, name, value) {
+  const def = await hs(`/crm/v3/properties/${objectType}/${name}`);
+  const current = def?.options || [];
+  if (current.some((o) => String(o.value).toLowerCase() === value.toLowerCase())) return { added: false };
+  const maxOrder = Math.max(-1, ...current.map((o) => Number(o.displayOrder ?? -1)));
+  const options = [...current.map(({ label, value: v, displayOrder, hidden, description }) => ({ label, value: v, displayOrder, hidden: !!hidden, ...(description ? { description } : {}) })),
+    { label: value, value, displayOrder: maxOrder + 1, hidden: false }];
+  await hs(`/crm/v3/properties/${objectType}/${name}`, { method: "PATCH", body: { options } });
+  _opts.delete(`${objectType}:${name}`);
+  return { added: true };
+}
+
 export async function fitEnumerations(objectType, props) {
   const out = { ...props };
   const unmatched = [];
+  const added = [];
   const norm = (s) => String(s ?? "").trim().toLowerCase();
   for (const [name, raw] of Object.entries(props)) {
     if (PLAIN_TEXT.has(name) || raw == null || raw === "") continue;
@@ -150,10 +182,25 @@ export async function fitEnumerations(objectType, props) {
     const parts = String(raw).split(/\s*[;,]\s*/).filter(Boolean);
     const hits = parts.length > 1 ? parts.map(find) : [];
     if (hits.length && hits.every(Boolean)) { out[name] = hits.map((o) => o.value).join(";"); continue; }
+    const value = String(raw).trim();
+    const allowed = AUTO_OPTIONS[objectType]?.[name];
+    if (allowed && allowed(value)) {
+      try {
+        await addPropertyOption(objectType, name, value);
+        out[name] = value;
+        added.push(`${name}: "${value}"`);
+        continue;
+      } catch (err) {
+        unmatched.push(`${name} ("${value.slice(0, 60)}" is not a HubSpot option and couldn't be added: ${String(err.message).slice(0, 120)})`);
+        delete out[name];
+        continue;
+      }
+    }
     delete out[name];
     unmatched.push(`${name} ("${String(raw).slice(0, 60)}" is not a HubSpot option)`);
   }
-  return { props: out, unmatched };
+  if (added.length) console.log("[hubspot] added dropdown options:", added.join(", "));
+  return { props: out, unmatched, added };
 }
 
 /** Create or update the contact. Returns { id, dropped }. */
