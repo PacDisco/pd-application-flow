@@ -346,6 +346,7 @@ Every call needs the header `x-apply-key: $APPLY_SERVICE_KEY`.
 - `GET /api/service/submissions?form=<jotformFormId>&email=`: applications in Jotform submission shape. IDs look like `pda_<uuid>`, and `jotform_id` is the mirrored Jotform submission.
 - `GET|POST /api/service/submission/pda_<uuid>`: read, or apply a portal edit (`submission[qid]=…`, the same params as Jotform). Edits are mirrored to Jotform while the mirror is on.
 - `POST /api/service/resync {id}`: re-run the Jotform/HubSpot sync (the dashboard's "Retry sync").
+- **Automatic:** `deploy-succeeded` (a Netlify event function) starts the same backfill after every production deploy, so new contact mappings reach existing contacts without anyone using the service key. Contacts with nothing new are skipped without calling HubSpot. Set `BACKFILL_ON_DEPLOY=off` to stop it.
 - `POST /api/service/backfill-contacts {since?}`: push the student's contact properties for every application (or those created since an ISO date) in the background function. Results are in the `apply-sync-background` function log.
 - `GET /api/file/<uuid>`: an uploaded file (the photo).
 
