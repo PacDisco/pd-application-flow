@@ -244,6 +244,88 @@ await t('dealProgress: payments logged on the deal that cover its amount count a
   assert.equal(RL.dealProgress([deal({ dealstage: 'f9i' })], pipes), null);
 });
 
+await t('kit: kinds, % commission on tuition paid, per-agent override', async () => {
+  const { mergeSettings: M, settingsFor, rewardFor, textVars: TV, cleanCommission, cleanSettings: CS } = await import('../public/referral-links-kit.mjs');
+  const st = M({ kinds: { agent: { commission: '12' }, instructor: { commission: 300, friendDiscount: 0 } } });
+  const agent = settingsFor(st, 'agent');
+  assert.deepEqual([agent.commissionType, agent.commission, agent.friendDiscount], ['percent', 12, 0]);
+  assert.deepEqual(rewardFor(agent, 14250), { amount: 1710, basis: '12% of $14,250' });
+  assert.equal(TV(agent).reward, 'a commission of 12% of tuition paid');
+  const over = settingsFor(st, 'agent', { commission_type: 'fixed', commission_value: '750' });
+  assert.deepEqual(rewardFor(over, 14250), { amount: 750, basis: 'fixed' });
+  assert.equal(settingsFor(st, 'instructor').commission, 300);
+  assert.equal(settingsFor(st, 'nonsense').kind, 'student');
+  assert.ok(cleanCommission('percent', 150).error);
+  assert.deepEqual(cleanCommission('fixed', ''), { type: null, value: null });
+  assert.ok(CS({ kinds: { agent: { commissionType: 'percent', commission: 101 } } }).errors['agent.commission']);
+});
+
+await t('agent: own invite wording, no discount (keeps pay-in-full), % of tuition PAID when paid in full', async () => {
+  await pool.query(`UPDATE referral_settings SET settings = settings || $1::jsonb WHERE id = 'pd'`, [JSON.stringify({ kinds: { agent: { commission: 10 } } })]);
+  RL.__resetSettings();
+  await pool.query(`INSERT INTO referral_codes (code, email, first_name, last_name, referrer_kind, org_name, created_by) VALUES ('heleen-abcd', 'heleen@agency.nl', 'Heleen', 'Visser', 'agent', 'Weg-Wijs', 'Jake')`);
+  const inv = (await call(handler, 'referral-link', 'invite?code=heleen-abcd', null, { method: 'GET' })).body.invite;
+  assert.equal(inv.kind, 'agent');
+  assert.match(inv.body, /^Heleen V\. from Weg-Wijs recommends Pacific Discovery/);
+  assert.equal(inv.discount, '', 'no discount badge');
+  assert.doesNotMatch(JSON.stringify(inv), /commission|10%/);
+  // An application through Heleen's link, paid in full: $9,000 deal, $8,800 actually paid (discounts) → 10% = $880.
+  const r = await call(apply, 'apply', 'start', {
+    values: { name: { first: 'Noa', last: 'Bakker' }, preferredName: 'Noa', dob: '2008-02-03', email: 'noa@example.nl', mobile: { cc: '31', number: '612345678' }, gender: 'Female', program: 'South America Gap Semester', term: 'Spring 2027' },
+    attribution: { ref: 'heleen-abcd' },
+  }, { ip: '10.4.0.1' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const ref = (await pool.query(`SELECT * FROM referrals WHERE referred_email = 'noa@example.nl'`)).rows[0];
+  assert.equal(ref.referrer_kind, 'agent'); assert.equal(ref.referrer_type, 'Agent (referral link)'); assert.equal(Number(ref.friend_discount), 0);
+  const app = (await pool.query(`SELECT id, enrolment, hubspot_deal_id FROM applications WHERE id = $1`, [ref.application_id])).rows[0];
+  assert.equal(app.enrolment?.referral, undefined, 'no friend discount → pay-in-full discount stays');
+  const alert = [...mails].reverse().find((m) => /^Referral: Noa Bakker/.test(m.subject));
+  assert.match(alert.text, /Heleen Visser \(agent, Weg-Wijs\)/);
+  assert.match(alert.text, /Commission: 10% of tuition paid/);
+  assert.match(alert.text, /No friend discount/);
+  up.crm.deals.set(app.hubspot_deal_id || '980', { id: app.hubspot_deal_id || '980', properties: { pipeline: '74958084', dealstage: 'f9w', amount: '9000', payment_1: '2500, pi_1, 2026-10-01', payment_2: '6300, wise, 2026-11-01' } });
+  if (!app.hubspot_deal_id) await pool.query(`UPDATE applications SET hubspot_deal_id = '980' WHERE id = $1`, [app.id]);
+  await pool.query(`UPDATE applications SET enrolment = '{"deposit":{"status":"paid"},"schedule":[{"kind":"deposit","amount":2500,"status":"paid"},{"kind":"balance","amount":6300,"status":"paid"}]}'::jsonb WHERE id = $1`, [app.id]);
+  const before = mails.length;
+  const out = await RL.runSweep({ ids: [ref.id] });
+  assert.equal(out.due, 1, JSON.stringify(out));
+  const due = (await pool.query(`SELECT reward_amount, reward_basis FROM referrals WHERE id = $1`, [ref.id])).rows[0];
+  assert.equal(Number(due.reward_amount), 880);
+  assert.equal(due.reward_basis, '10% of $8,800 paid');
+  const sent = mails.slice(before);
+  assert.ok(sent.find((m) => /^Commission due: Heleen Visser \(\$880\)/.test(m.subject) && /10% of \$8,800 paid/.test(m.text)));
+  assert.match(sent.find((m) => m.to === 'heleen@agency.nl').text, /\$880 commission is on its way; it will be paid under your agreement/);
+});
+
+await t('agent override: a fixed amount from their MoU beats the default %', async () => {
+  await pool.query(`INSERT INTO referral_codes (code, email, first_name, referrer_kind, commission_type, commission_value) VALUES ('stephanie-wxyz', 'steph@agency.nl', 'Stephanie', 'agent', 'fixed', 1000)`);
+  const ref = await RL.recordFriend({ code: 'stephanie-wxyz', email: 'jip@example.nl', first: 'Jip' });
+  up.crm.contacts.set('990', { id: '990', properties: { email: 'jip@example.nl' } });
+  up.crm.deals.set('991', { id: '991', properties: { pipeline: '74958084', dealstage: 'f9w', amount: '12000' } });
+  up.crm.assoc.set('990', ['991']);
+  await pool.query(`UPDATE referrals SET referred_contact_id = '990' WHERE id = $1`, [ref.id]);
+  await RL.runSweep({ ids: [ref.id] });
+  const due = (await pool.query(`SELECT reward_status, reward_amount, reward_basis FROM referrals WHERE id = $1`, [ref.id])).rows[0];
+  assert.deepEqual([due.reward_status, Number(due.reward_amount), due.reward_basis], ['due', 1000, null]);
+});
+
+await t('instructor: fixed bonus, own wording, discount from instructor settings', async () => {
+  await pool.query(`INSERT INTO referral_codes (code, email, first_name, last_name, referrer_kind) VALUES ('tama-qrst', 'tama@pd.org', 'Tama', 'Ngata', 'instructor')`);
+  const inv = (await call(handler, 'referral-link', 'invite?code=tama-qrst', null, { method: 'GET' })).body.invite;
+  assert.match(inv.body, /^Tama N\. leads Pacific Discovery programs/);
+  assert.equal(inv.discount, '$500');
+  const ref = await RL.recordFriend({ code: 'tama-qrst', email: 'ari@example.com', first: 'Ari' });
+  assert.equal(Number(ref.friend_discount), 500); assert.equal(ref.referrer_kind, 'instructor');
+  up.crm.contacts.set('995', { id: '995', properties: { email: 'ari@example.com' } });
+  up.crm.deals.set('996', { id: '996', properties: { pipeline: '74958084', dealstage: 'f9w', amount: '12000' } });
+  up.crm.assoc.set('995', ['996']);
+  await pool.query(`UPDATE referrals SET referred_contact_id = '995' WHERE id = $1`, [ref.id]);
+  const before = mails.length;
+  await RL.runSweep({ ids: [ref.id] });
+  assert.equal(Number((await pool.query(`SELECT reward_amount FROM referrals WHERE id = $1`, [ref.id])).rows[0].reward_amount), 250);
+  assert.ok(mails.slice(before).find((m) => /^Referral bonus due: Tama Ngata \(\$250\)/.test(m.subject)));
+});
+
 await t('service routes need the key; send-link emails a 7-day sign-in', async () => {
   assert.equal((await call(handler, 'referral-link', 'send-link', { code })).status, 403);
   const r = await call(handler, 'referral-link', 'send-link', { code }, { headers: { 'x-apply-key': 'svc-key' } });

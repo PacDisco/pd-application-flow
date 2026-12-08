@@ -28,9 +28,11 @@ import { depositPaid } from "./deal-close.mjs";
 import { fullyPaid } from "./payments.mjs";
 import { totalPaidForDeal } from "./deal-payments.mjs";
 import { sendMail, alertRecipients, EMAIL_LOGO_URL } from "./notify.mjs";
-import { DEFAULT_SETTINGS, mergeSettings, fill, textVars, usd, cleanCode, newCode, slugName } from "../../../public/referral-links-kit.mjs";
+import { DEFAULT_SETTINGS, mergeSettings, fill, textVars, usd, cleanCode, newCode, slugName, settingsFor, rewardFor, commissionText, KIND_LABELS, cleanKind } from "../../../public/referral-links-kit.mjs";
+import { dealPaid } from "./deal-paid.mjs";
+import { paidSoFar } from "./enrol.mjs";
 
-export { DEFAULT_SETTINGS, fill, textVars, cleanCode, newCode, slugName };
+export { DEFAULT_SETTINGS, fill, textVars, cleanCode, newCode, slugName, settingsFor, rewardFor };
 
 export const LOGIN_TTL_MIN = 30;
 export const SESSION_TTL_DAYS = 30;
@@ -38,6 +40,10 @@ export const SEND_LINK_TTL_DAYS = 7;
 export const COOKIE = "pd_ref";
 export const ASSOCIATION_LABEL = "Referred by";
 export const REFERRER_TYPE = "Student / alum (referral link)";
+/** HubSpot pd_referrer_type for each kind of referrer. */
+export const referrerType = (kind) => `${KIND_LABELS[cleanKind(kind)]} (referral link)`;
+/** What the reward is called, per kind (emails, dashboard). */
+export const REWARD_WORD = { student: "referral reward", agent: "commission", instructor: "referral bonus" };
 const HUBSPOT_PORTAL_ID = process.env.HUBSPOT_PORTAL_ID || "3855728";
 
 // ── settings ────────────────────────────────────────────────────────────────
@@ -167,8 +173,8 @@ export function dealProgress(deals, pipes) {
     const amount = Number(d.properties?.amount) || 0;
     const { totalPaid } = totalPaidForDeal(d.properties || {});
     const label = `${d.properties?.pd_program || pipe.label} · ${stage.label}`;
-    if (R.STAGES.closedWon.some((re) => re.test(stage.label)) || (amount > 0 && totalPaid >= amount - 0.5)) return { stage: "paid in full", basis: label };
-    best = best || { stage: "enrolled", basis: label };
+    if (R.STAGES.closedWon.some((re) => re.test(stage.label)) || (amount > 0 && totalPaid >= amount - 0.5)) return { stage: "paid in full", basis: label, amount, totalPaid, dealId: String(d.id) };
+    best = best || { stage: "enrolled", basis: label, amount, totalPaid, dealId: String(d.id) };
   }
   return best;
 }
@@ -277,13 +283,14 @@ const initial = (s) => (s ? `${String(s).trim()[0].toUpperCase()}.` : "");
 export async function profile(row) {
   const st = await settings();
   const link = linkFor(row.code);
-  const vars = textVars(st, { link, name: row.first_name || "", referrer: row.first_name || "A friend" });
+  const conf = settingsFor(st, row.referrer_kind, row);
+  const vars = textVars(conf, { link, name: row.first_name || "", referrer: row.first_name || "A friend", orgName: row.org_name || "" });
   const refs = await db().query(
     `SELECT referred_first_name, referred_last_name, stage, reward_status, reward_amount, created_at FROM referrals
       WHERE source = 'link' AND ref_code = $1 AND stage IS DISTINCT FROM 'self' ORDER BY created_at DESC LIMIT 100`, [row.code]);
   return {
-    code: row.code, link, firstName: row.first_name || "", active: row.active,
-    intro: fill(st.referrerIntro, vars), shareMessage: fill(st.shareMessage, vars), smallPrint: fill(st.smallPrint, vars),
+    code: row.code, link, firstName: row.first_name || "", active: row.active, kind: conf.kind,
+    intro: fill(conf.referrerIntro, vars), shareMessage: fill(conf.shareMessage, vars), smallPrint: fill(conf.smallPrint, vars),
     reward: vars.reward, discount: vars.discount, clicks: row.clicks || 0,
     referrals: refs.map((r) => ({
       name: `${r.referred_first_name || "Someone"} ${initial(r.referred_last_name)}`.trim(),
@@ -301,12 +308,13 @@ export async function invite(code, { count = true } = {}) {
   if (!row?.active || !st.enabled) return null;
   if (count) await db().query(`UPDATE referral_codes SET clicks = clicks + 1, last_click_at = now() WHERE code = $1`, [row.code]);
   const referrer = `${row.first_name || "A friend"}${row.last_name ? ` ${initial(row.last_name)}` : ""}`.trim();
-  const vars = textVars(st, { referrer, link: linkFor(row.code) });
+  const conf = settingsFor(st, row.referrer_kind, row);
+  const vars = textVars(conf, { referrer, link: linkFor(row.code), orgName: row.org_name || "" });
   return {
-    code: row.code, referrer, firstName: row.first_name || "",
-    // Friend-facing: never the referrer's reward.
-    headline: fill(st.inviteHeadline, vars), body: fill(st.inviteBody, vars), smallPrint: fill(st.inviteSmallPrint, vars),
-    discount: st.friendDiscount > 0 ? vars.discount : "",
+    code: row.code, referrer, firstName: row.first_name || "", kind: conf.kind,
+    // Friend-facing: never the referrer's reward or commission.
+    headline: fill(conf.inviteHeadline, vars), body: fill(conf.inviteBody, vars), smallPrint: fill(conf.inviteSmallPrint, vars),
+    discount: conf.friendDiscount > 0 ? vars.discount : "",
   };
 }
 
@@ -322,6 +330,7 @@ export async function recordFriend({ code, email, first, last, applicationId = n
   if (!row || !row.active || !friend) return { skipped: "unknown or inactive code" };
   if (friend === String(row.email).toLowerCase()) return { skipped: "self-referral" };
   const st = await settings();
+  const conf = settingsFor(st, row.referrer_kind, row);
   // Already credited to someone else's link → recorded, never rewarded.
   const other = (await db().query(
     `SELECT ref_code FROM referrals WHERE source = 'link' AND lower(referred_email) = $1 AND ref_code <> $2
@@ -330,8 +339,8 @@ export async function recordFriend({ code, email, first, last, applicationId = n
   const rows = await db().query(
     `INSERT INTO referrals (source, ref_code, referrer_type, referrer_email, referrer_first_name, referrer_last_name,
         referred_email, referred_first_name, referred_last_name, application_id, quiz_response_id, attribution,
-        stage, stage_at, reward_status, friend_discount, reward_note, referrer_contact_id, sync)
-     VALUES ('link', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now(), $13, $14, $15, $16, '{}'::jsonb)
+        stage, stage_at, reward_status, friend_discount, reward_note, referrer_contact_id, referrer_kind, sync)
+     VALUES ('link', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now(), $13, $14, $15, $16, $17, '{}'::jsonb)
      ON CONFLICT (ref_code, lower(referred_email)) WHERE source = 'link' DO UPDATE SET
         application_id      = COALESCE(referrals.application_id, EXCLUDED.application_id),
         quiz_response_id    = COALESCE(referrals.quiz_response_id, EXCLUDED.quiz_response_id),
@@ -340,9 +349,9 @@ export async function recordFriend({ code, email, first, last, applicationId = n
         stage    = CASE WHEN referrals.stage = 'lead' AND EXCLUDED.application_id IS NOT NULL THEN 'applied' ELSE referrals.stage END,
         stage_at = CASE WHEN referrals.stage = 'lead' AND EXCLUDED.application_id IS NOT NULL THEN now() ELSE referrals.stage_at END
      RETURNING *`,
-    [row.code, REFERRER_TYPE, row.email, row.first_name, row.last_name, friend, first || null, last || null,
+    [row.code, referrerType(conf.kind), row.email, row.first_name, row.last_name, friend, first || null, last || null,
       applicationId, quizResponseId, JSON.stringify(attribution || {}), stage, other ? "void" : "none",
-      st.friendDiscount, other ? `Already referred through ${other.ref_code}` : null, row.hubspot_contact_id]);
+      conf.friendDiscount, other ? `Already referred through ${other.ref_code}` : null, row.hubspot_contact_id, conf.kind]);
   return rows[0];
 }
 
@@ -384,7 +393,7 @@ export async function linkInHubSpot(ref, friendContactId) {
     else {
       const name = `${ref.referrer_first_name || ""} ${ref.referrer_last_name || ""}`.trim() || ref.referrer_email;
       const r = await HS.patchContact(friendContactId, {
-        pd_referred_by: name, pd_referred_by_email: ref.referrer_email, pd_referrer_type: REFERRER_TYPE,
+        pd_referred_by: name, pd_referred_by_email: ref.referrer_email, pd_referrer_type: ref.referrer_type || REFERRER_TYPE,
         pd_referral_date: today(), pd_referred_by_code: ref.ref_code,
         pd_referral_details: `Referral link ${linkFor(ref.ref_code)}${Number(ref.friend_discount) > 0 ? ` · friend discount ${usd(ref.friend_discount)}` : ""}`,
       });
@@ -417,14 +426,18 @@ async function alertAdmissionsOfApplicant(ref, app) {
   const st = await settings();
   const to = notifyList(st);
   if (!to.length) return ref;
+  const code = await codeRow(ref.ref_code);
+  const conf = settingsFor(st, code?.referrer_kind || ref.referrer_kind, code);
   const name = `${app.first_name || ""} ${app.last_name || ""}`.trim() || app.email;
   const by = `${ref.referrer_first_name || ""} ${ref.referrer_last_name || ""}`.trim() || ref.referrer_email;
+  const who = conf.kind === "student" ? by : `${by} (${KIND_LABELS[conf.kind].toLowerCase()}${code?.org_name ? `, ${code.org_name}` : ""})`;
+  const hasDiscount = Number(ref.friend_discount) > 0;
   const lines = [
-    `${name} (${app.email}) started an application through ${by}'s referral link (${ref.ref_code}).`,
+    `${name} (${app.email}) started an application through ${who}'s referral link (${ref.ref_code}).`,
     app.program ? `Program: ${app.program}${app.term ? ` (${app.term})` : ""}` : "",
-    Number(ref.friend_discount) > 0 ? `Friend discount: ${usd(ref.friend_discount)}. Take it off the HubSpot deal amount before you accept them, so the acceptance page and payment plan use the reduced price.` : "",
-    "They won't be offered the pay-in-full discount (the referral discount replaces it). The two-instalment discount still applies.",
-    `Referrer reward: ${usd(st.referrerReward)} once their tuition is paid in full. The dashboard will flag it.`,
+    hasDiscount ? `Friend discount: ${usd(ref.friend_discount)}. Take it off the HubSpot deal amount before you accept them, so the acceptance page and payment plan use the reduced price.` : "No friend discount for this referral; their normal discounts apply.",
+    hasDiscount ? "They won't be offered the pay-in-full discount (the referral discount replaces it). The two-instalment discount still applies." : "",
+    `${REWARD_WORD[conf.kind][0].toUpperCase()}${REWARD_WORD[conf.kind].slice(1)}: ${commissionText(conf.commissionType, conf.commission)}, once their tuition is paid in full. The dashboard will flag it.`,
   ].filter(Boolean);
   try {
     await sendMail(adminEmail(to, `Referral: ${name} — via ${by}`, lines, { replyTo: app.email, dealId: app.hubspot_deal_id }));
@@ -439,6 +452,7 @@ async function alertAdmissionsOfApplicant(ref, app) {
  */
 export async function markApplicationReferred(appId, ref) {
   if (!appId || !ref || ref.stage === "duplicate" || ref.reward_status === "void") return false;
+  if (!(Number(ref.friend_discount) > 0)) return false; // no friend discount → they keep the pay-in-full discount
   const rows = await db().query(
     `UPDATE applications SET enrolment = COALESCE(enrolment, '{}'::jsonb) || jsonb_build_object('referral', $2::jsonb), updated_at = now()
       WHERE id = $1 AND NOT (COALESCE(enrolment, '{}'::jsonb) ? 'referral') RETURNING id`,
@@ -523,11 +537,15 @@ export async function runSweep({ log = console, limit = SWEEP_LIMIT, ids = null 
       let next = await patchReferral(ref.id, {}, cols);
       // The reward is earned when the friend's tuition is paid in full.
       if (stage === "paid in full") {
+        const code = await codeRow(ref.ref_code);
+        const conf = settingsFor(st, code?.referrer_kind || ref.referrer_kind, code);
+        const base = conf.commissionType === "percent" ? await tuitionPaid(app, contactId, pipesOk) : 0;
+        const r = rewardFor(conf, base);
         const claimed = (await db().query(
-          `UPDATE referrals SET reward_status = 'due', reward_due_at = now(), reward_amount = $2,
-              friend_discount = COALESCE(friend_discount, $3)
-            WHERE id = $1 AND reward_status = 'none' RETURNING *`, [ref.id, st.referrerReward, st.friendDiscount]))[0];
-        if (claimed) { out.due++; next = claimed; await rewardDueEmails(next, app, st, basis, log); }
+          `UPDATE referrals SET reward_status = 'due', reward_due_at = now(), reward_amount = $2, reward_basis = $3,
+              referrer_kind = COALESCE(referrer_kind, $4)
+            WHERE id = $1 AND reward_status = 'none' RETURNING *`, [ref.id, r.amount, conf.commissionType === "percent" ? (base ? `${r.basis} paid` : r.basis) : null, conf.kind]))[0];
+        if (claimed) { out.due++; next = claimed; await rewardDueEmails(next, app, st, basis, log, conf); }
       }
     } catch (err) {
       out.failed++;
@@ -538,23 +556,43 @@ export async function runSweep({ log = console, limit = SWEEP_LIMIT, ids = null 
   return out;
 }
 
-async function rewardDueEmails(ref, app, st, basis, log) {
+/**
+ * Tuition the friend's family has actually paid (for % commissions): the
+ * payments logged on their HubSpot deal plus pd-apply's own record (paidSoFar),
+ * card surcharges excluded. Falls back to the deal amount, then the offer.
+ */
+export async function tuitionPaid(app, contactId, hubspot = true) {
+  let paid = 0; let amount = 0;
+  if (app?.hubspot_deal_id && hubspot) {
+    const dp = await dealPaid(app, { fresh: true }).catch(() => null);
+    paid = paidSoFar(app, app.enrolment || {}, dp);
+    amount = Number(dp?.amount) || 0;
+  } else if (app) paid = paidSoFar(app, app.enrolment || {}, null);
+  if (!paid && contactId && hubspot) {
+    const pr = await contactProgress(contactId).catch(() => null);
+    paid = Number(pr?.totalPaid) || 0; amount = amount || Number(pr?.amount) || 0;
+  }
+  return paid || amount || Number(app?.enrolment?.offer?.tuition) || 0;
+}
+
+async function rewardDueEmails(ref, app, st, basis, log, conf = settingsFor(st, ref.referrer_kind)) {
   const friend = `${ref.referred_first_name || ""} ${ref.referred_last_name || ""}`.trim() || ref.referred_email;
   const by = `${ref.referrer_first_name || ""} ${ref.referrer_last_name || ""}`.trim() || ref.referrer_email;
   const sync = {};
   const to = notifyList(st);
   if (to.length) {
     try {
-      await sendMail(adminEmail(to, `Referral reward due: ${by} (${usd(ref.reward_amount)})`, [
-        `${friend} has paid their tuition in full${basis ? ` (${basis})` : ""}. They came through ${by}'s referral link (${ref.ref_code}).`,
-        `Pay ${by} <${ref.referrer_email}> the ${usd(ref.reward_amount)} referral reward, then mark it paid in the dashboard: Referral Form → Referral links.`,
+      const word = REWARD_WORD[conf.kind];
+      await sendMail(adminEmail(to, `${word[0].toUpperCase()}${word.slice(1)} due: ${by} (${usd(ref.reward_amount)})`, [
+        `${friend} has paid their tuition in full${basis ? ` (${basis})` : ""}. They came through ${by}'s referral link (${ref.ref_code}${conf.kind !== "student" ? `, ${KIND_LABELS[conf.kind].toLowerCase()}` : ""}).`,
+        `Pay ${by} <${ref.referrer_email}> the ${usd(ref.reward_amount)} ${word}${ref.reward_basis ? ` (${ref.reward_basis})` : ""}, then mark it paid in the dashboard: Referral Form → Referral links.`,
         Number(ref.friend_discount) > 0 ? `Check that ${friend}'s ${usd(ref.friend_discount)} friend discount is on their HubSpot deal.` : "",
       ].filter(Boolean), { replyTo: ref.referrer_email, dealId: app?.hubspot_deal_id }));
       sync.dueAlert = ok({ to });
     } catch (err) { log.error?.("[referral sweep] admin email:", err.message); sync.dueAlert = fail(err); }
   }
   if (st.emailReferrerOnEnrol) {
-    try { await sendMail(referrerEnrolledEmail(ref, st)); sync.referrerEmail = ok(); }
+    try { await sendMail(referrerEnrolledEmail(ref, st, conf)); sync.referrerEmail = ok(); }
     catch (err) { log.error?.("[referral sweep] referrer email:", err.message); sync.referrerEmail = fail(err); }
   }
   await patchReferral(ref.id, sync);
@@ -582,11 +620,13 @@ export function loginEmail(row, token, st, { days = 0 } = {}) {
   const url = `${siteUrl()}/referrals?login=${encodeURIComponent(token)}`;
   const hi = row.first_name ? `Hi ${row.first_name},` : "Hi,";
   const valid = days ? `${days} days` : `${LOGIN_TTL_MIN} minutes`;
-  const vars = textVars(st, { link: linkFor(row.code) });
+  const conf = settingsFor(st, row.referrer_kind, row);
+  const vars = textVars(conf, { link: linkFor(row.code) });
+  const offer = `When someone you refer enrolls and their tuition is paid in full, you get ${vars.reward}${conf.friendDiscount > 0 ? `, and they get ${vars.discount} off tuition` : ""}.`;
   return {
     from: from(), to: row.email, replyTo: ADMISSIONS,
     subject: "Your Pacific Discovery referral link",
-    text: `${hi}\n\nOpen this link to see your personal referral link and the friends you've referred (it works for ${valid}):\n${url}\n\nYour referral link: ${linkFor(row.code)}\n\nWhen someone you refer enrolls, you get ${vars.reward} and they get ${vars.discount} off tuition.\n\nPacific Discovery`,
+    text: `${hi}\n\nOpen this link to see your personal referral link and the people you've referred (it works for ${valid}):\n${url}\n\nYour referral link: ${linkFor(row.code)}\n\n${offer}\n\nPacific Discovery`,
     html: shell(`<p>${esc(hi)}</p><p>Open your referral page to copy your personal link, share it, and see who you've referred.</p>${button(url, "Open my referral page")}
       <p style="font-size:13px;color:#6b7378">This button works for ${esc(valid)}. Your link itself never expires: <a href="${esc(linkFor(row.code))}">${esc(linkFor(row.code))}</a></p>`),
   };
@@ -602,16 +642,18 @@ export function notFoundEmail(email) {
   };
 }
 
-export function referrerEnrolledEmail(ref, st) {
+export function referrerEnrolledEmail(ref, st, conf = settingsFor(st, ref.referrer_kind)) {
   const hi = ref.referrer_first_name ? `Hi ${ref.referrer_first_name},` : "Hi,";
   const friend = ref.referred_first_name || "Your friend";
-  const reward = fill(st.rewardLabel || "{reward}", { reward: usd(ref.reward_amount ?? st.referrerReward) });
+  const amount = fill(conf.rewardLabel || "{reward}", { reward: usd(ref.reward_amount ?? conf.commission) });
+  const reward = conf.kind === "student" ? `${amount} thank-you` : `${usd(ref.reward_amount ?? conf.commission)} ${REWARD_WORD[conf.kind]}`;
+  const how = conf.kind === "agent" ? "it will be paid under your agreement with Pacific Discovery" : "our team will be in touch about how you'd like to receive it";
   return {
     from: from(), to: ref.referrer_email, replyTo: ADMISSIONS,
     subject: `${friend} is going with Pacific Discovery!`,
-    text: `${hi}\n\n${friend} is all set for their Pacific Discovery program, and they came through your referral link. Thank you! Your ${reward} thank-you is on its way; our team will be in touch about how you'd like to receive it.\n\nYour link still works, so keep sharing: ${linkFor(ref.ref_code)}\n\nPacific Discovery`,
+    text: `${hi}\n\n${friend} is all set for their Pacific Discovery program, and they came through your referral link. Thank you! Your ${reward} is on its way; ${how}.\n\nYour link still works, so keep sharing: ${linkFor(ref.ref_code)}\n\nPacific Discovery`,
     html: shell(`<p>${esc(hi)}</p><p><strong>${esc(friend)}</strong> is all set for their Pacific Discovery program, and they came through your referral link. Thank you!</p>
-      <p>Your ${esc(reward)} thank-you is on its way; our team will be in touch about how you'd like to receive it.</p>
+      <p>Your ${esc(reward)} is on its way; ${esc(how)}.</p>
       <p>Your link still works, so keep sharing: <a href="${esc(linkFor(ref.ref_code))}">${esc(linkFor(ref.ref_code))}</a></p>`),
   };
 }
