@@ -125,6 +125,7 @@ await t('invite: counts a view (not in preview); unknown or turned-off codes 404
   assert.equal(r.body.invite.referrer, 'Sam R.');
   assert.equal(r.body.invite.discount, '$300');
   assert.match(r.body.invite.headline, /^Sam R\. thinks/);
+  assert.doesNotMatch(JSON.stringify(r.body.invite), /\$400|thank-you/, 'no referrer reward on the friend\'s page');
   await call(handler, 'referral-link', `invite?code=${code}&preview=1`, null, { method: 'GET' });
   assert.equal((await pool.query(`SELECT clicks FROM referral_codes WHERE code = $1`, [code])).rows[0].clicks, 1);
   assert.equal((await call(handler, 'referral-link', 'invite?code=zzz-0000', null, { method: 'GET' })).status, 404);

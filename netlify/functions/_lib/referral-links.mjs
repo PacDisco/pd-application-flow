@@ -304,7 +304,8 @@ export async function invite(code, { count = true } = {}) {
   const vars = textVars(st, { referrer, link: linkFor(row.code) });
   return {
     code: row.code, referrer, firstName: row.first_name || "",
-    headline: fill(st.inviteHeadline, vars), body: fill(st.inviteBody, vars), smallPrint: fill(st.smallPrint, vars),
+    // Friend-facing: never the referrer's reward.
+    headline: fill(st.inviteHeadline, vars), body: fill(st.inviteBody, vars), smallPrint: fill(st.inviteSmallPrint, vars),
     discount: st.friendDiscount > 0 ? vars.discount : "",
   };
 }

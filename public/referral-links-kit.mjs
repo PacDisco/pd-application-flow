@@ -16,12 +16,14 @@ export const DEFAULT_SETTINGS = {
   inviteHeadline: "{referrer} thinks you'd love Pacific Discovery",
   inviteBody: "{referrer} traveled with Pacific Discovery and sent you this personal invite. Small groups, expert instructors, and a semester or summer you'll talk about for years. Start your application through this page and you'll get {discount} off your program tuition.",
   smallPrint: "The {discount} discount comes off tuition for a new student who applies through this link, in place of the pay-in-full discount. The {reward} thank-you is paid once that student's tuition has been paid in full. One referrer per new student, and you can't refer yourself.",
+  // The friend's invite page: no mention of the referrer's reward.
+  inviteSmallPrint: 'The {discount} discount comes off tuition for a new student who applies through this link, in place of the pay-in-full discount. One discount per student.',
   notifyEmails: '',
   emailReferrerOnEnrol: true,
 };
 
 /** Which setting keys hold wording (for the editor). */
-export const TEXT_KEYS = ['rewardLabel', 'referrerIntro', 'shareMessage', 'inviteHeadline', 'inviteBody', 'smallPrint'];
+export const TEXT_KEYS = ['rewardLabel', 'referrerIntro', 'shareMessage', 'inviteHeadline', 'inviteBody', 'smallPrint', 'inviteSmallPrint'];
 
 export const money = (v) => { const n = Math.round(Number(v) * 100) / 100; return Number.isFinite(n) && n >= 0 ? n : 0; };
 export const usd = (n) => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: Number.isInteger(Number(n)) ? 0 : 2 }).format(Number(n) || 0);
