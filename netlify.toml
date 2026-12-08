@@ -97,3 +97,29 @@
   for = "/accept.html"
   [headers.values]
     Cache-Control = "no-cache"
+
+# Referral links: a student's page (/referrals) and the friend's invite page (/r/<code>).
+[[redirects]]
+  from = "/referrals"
+  to = "/referrals.html"
+  status = 200
+
+[[redirects]]
+  from = "/r/*"
+  to = "/invite.html"
+  status = 200
+
+[[headers]]
+  for = "/referrals.html"
+  [headers.values]
+    Cache-Control = "no-cache"
+
+[[headers]]
+  for = "/invite.html"
+  [headers.values]
+    Cache-Control = "no-cache"
+
+[[headers]]
+  for = "/referral-page.js"
+  [headers.values]
+    Cache-Control = "no-cache"

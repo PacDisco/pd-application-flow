@@ -19,6 +19,7 @@ import { json, readJson, errorResponse, siteUrl, flag } from "./_lib/http.mjs";
 import * as K from "../../public/form-kit.mjs";
 import * as A from "./_lib/applications.mjs";
 import { sanitizeAttribution } from "../../public/attribution-kit.mjs";
+import { withRef } from "./_lib/referral-links.mjs";
 import { createAppFeeCheckout, getCheckoutSession } from "./_lib/stripe.mjs";
 import { dealPaid } from "./_lib/deal-paid.mjs";
 import { publishedTermsOrNull } from "./_lib/terms.mjs";
@@ -204,7 +205,8 @@ async function start(req, context) {
     if ((rows[0]?.n || 0) >= 8) throw bad("Too many applications from this connection. Please try again later.", 429);
   }
 
-  const attribution = sanitizeAttribution(body.attribution);
+  // `ref` = a student's referral code from the pd_ref cookie (/r/<code>).
+  const attribution = withRef(sanitizeAttribution(body.attribution), body.attribution?.ref);
   const userAgent = req.headers.get("user-agent");
   let { app, token } = await A.createFromStep1({ schema, rev, clean: res.clean, attribution, ip, userAgent });
   // Same email (and date of birth) already sent a full application → reuse it

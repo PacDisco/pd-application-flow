@@ -1,0 +1,265 @@
+// Referral links: who qualifies, email sign-in, the invite page, friends
+// recorded from the quiz and the application, HubSpot linking, the admissions
+// alert, and the hourly sweep turning a deposit into a reward that's due.
+// Needs TEST_PG_URL with pd-dashboard's MIGRATION-apply, -quiz, -enrolment,
+// -referral and -referral-links applied.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { setupDb, fakeUpstreams } from './harness.mjs';
+import { cleanSettings, mergeSettings, fill, textVars, cleanCode } from '../public/referral-links-kit.mjs';
+
+Object.assign(process.env, { HUBSPOT_TOKEN: 'x', JOTFORM_API_KEY: 'x', JOTFORM_MIRROR: 'off', HUBSPOT_SYNC: 'off', SMTP_USER: 'apply@pacificdiscovery.org', SMTP_PASS: 'x', APPLY_SITE_URL: 'https://apply.example.org', APPLY_SERVICE_KEY: 'svc-key' });
+delete process.env.URL; // run syncs inline
+
+const appSchema = JSON.parse(readFileSync(new URL('../scripts/seed-schema.json', import.meta.url)));
+const { pool } = await setupDb(appSchema);
+await pool.query('TRUNCATE referral_logins, referral_codes, referrals CASCADE');
+await pool.query(`DELETE FROM referral_settings`);
+await pool.query(`INSERT INTO referral_settings (id, settings) VALUES ('pd', $1)`, [JSON.stringify({ referrerReward: 400, friendDiscount: 300 })]);
+const up = fakeUpstreams();
+const mails = [];
+const { __setTransport } = await import('../netlify/functions/_lib/notify.mjs');
+__setTransport({ sendMail: async (m) => { mails.push(m); return {}; } });
+const RL = await import('../netlify/functions/_lib/referral-links.mjs');
+const handler = (await import('../netlify/functions/referral-links.mjs')).default;
+const quiz = (await import('../netlify/functions/quiz.mjs')).default;
+const apply = (await import('../netlify/functions/apply.mjs')).default;
+
+let n = 0; const t = async (name, fn) => { await fn(); n++; console.log('  ✓', name); };
+const call = async (fn, base, path, body, { method = 'POST', ip = '10.1.0.1', headers = {} } = {}) => {
+  const res = await fn(new Request(`https://apply.example.org/api/${base}/${path}`, { method, headers: { ...(body ? { 'content-type': 'application/json' } : {}), ...headers }, body: body ? JSON.stringify(body) : undefined }), { ip });
+  return { status: res.status, body: await res.json() };
+};
+const contactByEmail = (e) => [...up.crm.contacts.values()].find((c) => c.properties.email === e);
+const lastMailTo = (e) => [...mails].reverse().find((m) => String(m.to).includes(e));
+
+// An alum on HubSpot: Fall Semester deal at Deposit Paid/Customer.
+up.crm.contacts.set('900', { id: '900', properties: { email: 'sam.alum@example.com', firstname: 'Sam', lastname: 'Rivera' } });
+up.crm.deals.set('950', { id: '950', properties: { dealname: 'Sam Rivera', pipeline: '74958084', dealstage: 'f9d', pd_program: 'South America Semester' } });
+up.crm.assoc.set('900', ['950']);
+// An applicant who never paid a deposit.
+up.crm.contacts.set('901', { id: '901', properties: { email: 'just.applied@example.com', firstname: 'Jo' } });
+up.crm.deals.set('951', { id: '951', properties: { pipeline: '74958084', dealstage: 'f9i' } });
+up.crm.assoc.set('901', ['951']);
+
+await t('kit: settings merge, cleaning, placeholders, codes', () => {
+  const st = mergeSettings({ referrerReward: '250', friendDiscount: '', rewardLabel: '{reward} gift card' });
+  assert.equal(st.referrerReward, 250);
+  assert.equal(st.friendDiscount, 500, 'blank → default');
+  assert.equal(textVars(st).reward, '$250 gift card');
+  assert.equal(fill('Hi {referrer}, {nope}', { referrer: 'Sam' }), 'Hi Sam, {nope}');
+  const c = cleanSettings({ referrerReward: -5, notifyEmails: 'a@b.co, nope', shareMessage: 'no link here', junk: 1 });
+  assert.ok(c.errors.referrerReward && c.errors.notifyEmails && c.errors.shareMessage);
+  assert.equal('junk' in c.settings, false);
+  assert.equal(cleanCode('Sam-K7Q2'), 'sam-k7q2');
+  assert.equal(cleanCode('../x'), '');
+  assert.match(RL.newCode('Zoë'), /^zoe-[a-z2-9]{4}$/);
+});
+
+await t('who qualifies: deposit-paid or later in a PD program pipeline; parents and applicants don\'t', () => {
+  const fall = up.crm.pipelines.find((p) => p.label === 'Fall Semester');
+  const apps = up.crm.pipelines.find((p) => p.label === 'PD Applications');
+  assert.equal(RL.studentStage(fall, 'f9d')?.label, 'Deposit Paid/Customer');
+  assert.equal(RL.studentStage(fall, 'f9w')?.label, 'Closed Won');
+  assert.equal(RL.studentStage(fall, 'f9i'), null, 'interview');
+  assert.equal(RL.studentStage(fall, 'f9x'), null, 'cancelled');
+  assert.equal(RL.studentStage(apps, 'a2'), null, 'PD Applications never counts');
+  assert.equal(RL.studentStage({ id: '999', label: 'Unearthed Programs', stages: [{ id: 'z', label: 'Closed Won' }] }, 'z'), null, 'other brands');
+  assert.deepEqual(RL.studentDealIds([
+    { toObjectId: 1, associationTypes: [{ label: 'Parent' }, { label: null }] },
+    { toObjectId: 2, associationTypes: [{ label: 'Student' }] },
+    { toObjectId: 3, associationTypes: [{ label: null }] },
+    { toObjectId: 4, associationTypes: [{ label: 'Parent' }, { label: 'Student' }] },
+  ]), ['2', '3', '4']);
+});
+
+let session; let code;
+await t('request: an alum gets a sign-in email; the answer is the same for anyone', async () => {
+  const r = await call(handler, 'referral-link', 'request', { email: 'Sam.Alum@example.com' });
+  assert.equal(r.status, 200); assert.deepEqual(r.body, { ok: true });
+  const m = lastMailTo('sam.alum@example.com');
+  assert.match(m.subject, /referral link/);
+  const token = /login=([\w-]+)/.exec(m.text)[1];
+  const row = (await pool.query(`SELECT * FROM referral_codes WHERE email = 'sam.alum@example.com'`)).rows[0];
+  code = row.code;
+  assert.match(code, /^sam-[a-z2-9]{4}$/);
+  assert.equal(row.hubspot_contact_id, '900');
+  assert.match(row.basis, /South America Semester · Deposit Paid/);
+
+  const no = await call(handler, 'referral-link', 'request', { email: 'just.applied@example.com' });
+  assert.deepEqual(no.body, { ok: true }, 'same answer, so the page never reveals who is a student');
+  assert.match(lastMailTo('just.applied@example.com').text, /couldn't find a Pacific Discovery trip/);
+  assert.equal((await pool.query(`SELECT count(*)::int n FROM referral_codes WHERE email = 'just.applied@example.com'`)).rows[0].n, 0);
+
+  const bad = await call(handler, 'referral-link', 'request', { email: 'nope' });
+  assert.equal(bad.status, 422);
+  const hp = await call(handler, 'referral-link', 'request', { email: 'sam.alum@example.com', hp: 'bot' });
+  assert.deepEqual(hp.body, { ok: true });
+
+  const login = await call(handler, 'referral-link', 'login', { token });
+  assert.equal(login.status, 200, JSON.stringify(login.body));
+  session = login.body.session;
+  assert.equal(login.body.profile.link, `https://apply.example.org/r/${code}`);
+  assert.match(login.body.profile.intro, /\$400.*\$300 off/);
+  assert.match(login.body.profile.shareMessage, new RegExp(`/r/${code}`));
+  const again = await call(handler, 'referral-link', 'login', { token });
+  assert.equal(again.status, 401, 'one-time link');
+});
+
+await t('rate limit: 5 sign-in emails per address per hour', async () => {
+  for (let i = 0; i < 4; i++) await call(handler, 'referral-link', 'request', { email: 'sam.alum@example.com' }, { ip: `10.2.0.${i}` });
+  const r = await call(handler, 'referral-link', 'request', { email: 'sam.alum@example.com' }, { ip: '10.2.0.9' });
+  assert.equal(r.status, 429);
+});
+
+await t('me: needs the session', async () => {
+  const r = await call(handler, 'referral-link', 'me', null, { method: 'GET', headers: { authorization: `Bearer ${session}` } });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.profile.code, code);
+  assert.equal((await call(handler, 'referral-link', 'me', null, { method: 'GET', headers: { authorization: 'Bearer nope' } })).status, 401);
+});
+
+await t('invite: counts a view (not in preview); unknown or turned-off codes 404', async () => {
+  const r = await call(handler, 'referral-link', `invite?code=${code}`, null, { method: 'GET' });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.invite.referrer, 'Sam R.');
+  assert.equal(r.body.invite.discount, '$300');
+  assert.match(r.body.invite.headline, /^Sam R\. thinks/);
+  await call(handler, 'referral-link', `invite?code=${code}&preview=1`, null, { method: 'GET' });
+  assert.equal((await pool.query(`SELECT clicks FROM referral_codes WHERE code = $1`, [code])).rows[0].clicks, 1);
+  assert.equal((await call(handler, 'referral-link', 'invite?code=zzz-0000', null, { method: 'GET' })).status, 404);
+});
+
+await t('quiz through the link: friend recorded, linked to Sam in HubSpot', async () => {
+  const quizSeed = JSON.parse(readFileSync(new URL('../scripts/quiz-seed.json', import.meta.url)));
+  const answers = {};
+  for (const st of quizSeed.steps) for (const sec of st.sections) for (const f of sec.fields) {
+    if (f.type === 'radio' || f.type === 'select') answers[f.key] = f.options[0].label ?? f.options[0];
+    if (f.type === 'checkbox') answers[f.key] = [f.options[0].label ?? f.options[0]];
+  }
+  const values = { ...answers, name: { first: 'Mia', last: 'Chen' }, email: 'mia@example.com', mobile: { cc: '1', number: '303 555 0123' } };
+  const r = await call(quiz, 'quiz', 'submit', { values, attribution: { ref: code.toUpperCase(), last: { utm_source: 'student-referral', utm_medium: 'referral' } } });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const ref = (await pool.query(`SELECT * FROM referrals WHERE lower(referred_email) = 'mia@example.com'`)).rows[0];
+  assert.equal(ref.source, 'link'); assert.equal(ref.ref_code, code); assert.equal(ref.stage, 'lead');
+  assert.equal(Number(ref.friend_discount), 300);
+  const mia = contactByEmail('mia@example.com');
+  assert.equal(mia.properties.pd_referred_by_email, 'sam.alum@example.com');
+  assert.equal(mia.properties.pd_referred_by, 'Sam Rivera');
+  assert.equal(mia.properties.pd_referred_by_code, code);
+  assert.ok(up.crm.assocLog.some((a) => a.from === 'contacts' && a.fromId === mia.id && a.to === 'contacts' && a.toId === '900'), 'friend → referrer association');
+  assert.equal(contactByEmail('sam.alum@example.com').properties.pd_referral_code, code);
+  assert.match(contactByEmail('sam.alum@example.com').properties.pd_referrals_made, /<mia@example\.com> \(link\)/);
+});
+
+let appId;
+await t('application through the link: same row moves to "applied"; admissions told about the discount', async () => {
+  const before = mails.length;
+  const r = await call(apply, 'apply', 'start', {
+    values: { name: { first: 'Mia', last: 'Chen' }, preferredName: 'Mia', dob: '2008-05-06', email: 'mia@example.com', mobile: { cc: '1', number: '303 555 0123' }, gender: 'Female', program: 'South America Gap Semester', term: 'Spring 2027' },
+    attribution: { ref: code },
+  }, { ip: '10.3.0.1' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const rows = (await pool.query(`SELECT * FROM referrals WHERE lower(referred_email) = 'mia@example.com'`)).rows;
+  assert.equal(rows.length, 1, 'one row per friend + code');
+  assert.equal(rows[0].stage, 'applied');
+  appId = rows[0].application_id;
+  assert.ok(appId);
+  const app = (await pool.query(`SELECT attribution, sync FROM applications WHERE id = $1`, [appId])).rows[0];
+  assert.equal(app.attribution.ref, code);
+  assert.equal(app.sync.referral.ok, true, JSON.stringify(app.sync.referral));
+  const alert = mails.slice(before).find((m) => /^Referral: Mia Chen/.test(m.subject));
+  assert.ok(alert, 'admissions alert');
+  assert.match(alert.text, /\$300\. Take it off the HubSpot deal amount/);
+  assert.match(alert.text, /won't be offered the pay-in-full discount/);
+});
+
+await t('referred applicant: no pay-in-full discount; two instalments unchanged', async () => {
+  const { familyDiscounts } = await import('../netlify/functions/_lib/enrol.mjs');
+  const e = (await pool.query(`SELECT enrolment FROM applications WHERE id = $1`, [appId])).rows[0].enrolment;
+  assert.equal(e.referral.code, code);
+  assert.equal(e.referral.friendDiscount, 300);
+  const offer = { discounts: { full: 1000, two: 400 } };
+  const app = { program: 'South America Gap Semester' };
+  assert.deepEqual(familyDiscounts(app, { offer }, appSchema), { full: 1000, two: 400 }, 'not referred: both');
+  assert.deepEqual(familyDiscounts(app, { offer, referral: e.referral }, appSchema), { full: 0, two: 400 }, 'referred: no pay-in-full');
+  assert.equal(await RL.markApplicationReferred(appId, { stage: 'duplicate', ref_code: 'x' }), false, 'a duplicate never marks');
+});
+
+await t('self-referral ignored; a second link for the same friend is recorded but never rewarded', async () => {
+  const s = await RL.recordFriend({ code, email: 'SAM.ALUM@example.com' });
+  assert.equal(s.skipped, 'self-referral');
+  const other = await RL.ensureCode({ email: 'kai@example.com', first: 'Kai', createdBy: 'Jake' });
+  const dup = await RL.recordFriend({ code: other.code, email: 'mia@example.com', first: 'Mia' });
+  assert.equal(dup.stage, 'duplicate'); assert.equal(dup.reward_status, 'void');
+  assert.match(dup.reward_note, new RegExp(code));
+});
+
+await t('sweep: deposit → "enrolled", no reward; paid in full → reward due (once), emails', async () => {
+  let out = await RL.runSweep();
+  assert.equal(out.due, 0);
+  await pool.query(`UPDATE applications SET enrolment = enrolment || '{"deposit":{"status":"paid","amount":2250},"schedule":[{"kind":"deposit","amount":2250,"status":"paid"},{"kind":"instalment","amount":5000,"status":"scheduled"}]}'::jsonb WHERE id = $1`, [appId]);
+  await pool.query(`UPDATE referrals SET checked_at = NULL`);
+  out = await RL.runSweep();
+  assert.equal(out.due, 0, 'a deposit alone earns nothing');
+  let ref = (await pool.query(`SELECT * FROM referrals WHERE application_id = $1`, [appId])).rows[0];
+  assert.equal(ref.stage, 'enrolled'); assert.equal(ref.reward_status, 'none');
+  await pool.query(`UPDATE applications SET enrolment = jsonb_set(enrolment, '{schedule,1,status}', '"paid"') WHERE id = $1`, [appId]);
+  await pool.query(`UPDATE referrals SET checked_at = NULL`);
+  const before = mails.length;
+  out = await RL.runSweep();
+  assert.equal(out.due, 1, JSON.stringify(out));
+  ref = (await pool.query(`SELECT * FROM referrals WHERE application_id = $1`, [appId])).rows[0];
+  assert.equal(ref.stage, 'paid in full'); assert.equal(ref.reward_status, 'due'); assert.equal(Number(ref.reward_amount), 400);
+  const sent = mails.slice(before);
+  assert.ok(sent.find((m) => /Referral reward due: Sam Rivera \(\$400\)/.test(m.subject) && /paid their tuition in full/.test(m.text)));
+  assert.ok(sent.find((m) => m.to === 'sam.alum@example.com' && /Mia is going/.test(m.subject)));
+  await pool.query(`UPDATE referrals SET checked_at = NULL`);
+  assert.equal((await RL.runSweep()).due, 0, 'never twice');
+  const me = await call(handler, 'referral-link', 'me', null, { method: 'GET', headers: { authorization: `Bearer ${session}` } });
+  assert.deepEqual(me.body.profile.referrals.map((r) => [r.name, r.stage, r.reward]), [['Mia C.', 'Enrolled and paid', 'On its way']]);
+});
+
+await t('HubSpot-only: Deposit Paid stage → enrolled; Closed Won → reward due', async () => {
+  const kai = await RL.codeByEmail('kai@example.com');
+  up.crm.contacts.set('960', { id: '960', properties: { email: 'leo@example.com', firstname: 'Leo' } });
+  up.crm.deals.set('961', { id: '961', properties: { pipeline: '694619955', dealstage: 's9d', pd_program: 'Bali Summer Program', amount: '9000' } });
+  up.crm.assoc.set('960', ['961']);
+  const ref = await RL.recordFriend({ code: kai.code, email: 'leo@example.com', first: 'Leo' });
+  await pool.query(`UPDATE referrals SET referred_contact_id = '960' WHERE id = $1`, [ref.id]);
+  let out = await RL.runSweep({ ids: [ref.id] });
+  assert.equal(out.due, 0);
+  assert.equal((await pool.query(`SELECT stage FROM referrals WHERE id = $1`, [ref.id])).rows[0].stage, 'enrolled');
+  up.crm.deals.get('961').properties.dealstage = 's9w';
+  out = await RL.runSweep({ ids: [ref.id] });
+  assert.equal(out.due, 1);
+});
+
+await t('dealProgress: payments logged on the deal that cover its amount count as paid in full', () => {
+  const pipes = up.crm.pipelines;
+  const deal = (props) => ({ id: '1', properties: { pipeline: '74958084', dealstage: 'f9d', amount: '10000', ...props } });
+  assert.equal(RL.dealProgress([deal({})], pipes).stage, 'enrolled');
+  assert.equal(RL.dealProgress([deal({ payment_1: '2500, pi_1, 2026-10-01', payment_2: '7500, wise, 2026-11-01' })], pipes).stage, 'paid in full');
+  assert.equal(RL.dealProgress([deal({ dealstage: 'f9i' })], pipes), null);
+});
+
+await t('service routes need the key; send-link emails a 7-day sign-in', async () => {
+  assert.equal((await call(handler, 'referral-link', 'send-link', { code })).status, 403);
+  const r = await call(handler, 'referral-link', 'send-link', { code }, { headers: { 'x-apply-key': 'svc-key' } });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.match(lastMailTo('sam.alum@example.com').text, /works for 7 days/);
+  const chk = await call(handler, 'referral-link', 'check', { email: 'just.applied@example.com' }, { headers: { 'x-apply-key': 'svc-key' } });
+  assert.equal(chk.body.ok, false);
+});
+
+await t('turned off: no invite, no sign-in', async () => {
+  await pool.query(`UPDATE referral_codes SET active = false WHERE code = $1`, [code]);
+  assert.equal((await call(handler, 'referral-link', `invite?code=${code}`, null, { method: 'GET' })).status, 404);
+  assert.equal((await call(handler, 'referral-link', 'me', null, { method: 'GET', headers: { authorization: `Bearer ${session}` } })).status, 403);
+  const r = await RL.recordFriend({ code, email: 'new.friend@example.com' });
+  assert.ok(r.skipped);
+});
+
+up.restore();
+await pool.end();
+console.log(`referral-links: ${n} passed`);

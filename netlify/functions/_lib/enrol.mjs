@@ -95,10 +95,13 @@ export async function makeOffer(app, schema, { holdDays, now = new Date() } = {}
   if (!dates.start) throw bad(`No start date for ${app.program} ${app.term || ""} — ${dates.reason ? `${dates.reason}. ` : ""}The HubSpot program record needs a Program Start Date before this applicant can be accepted.`.replace(/\s+—/, " —"), 409);
   if (P.day(dates.start) <= P.day(now)) throw bad("This departure has already started.", 409);
   const paid = paidSoFar(app, {}, deal);
-  // Scholarship students aren't offered the plan discounts.
+  // Scholarship students aren't offered the plan discounts. Students who came
+  // through a referral link get the friend discount instead of the pay-in-full one.
   const { enrolment: before } = await readEnrolment(app.id);
+  const plan = before?.scholarship ? { full: 0, two: 0 } : planDiscounts(schema, app);
+  if (before?.referral) plan.full = 0;
   return {
-    tuition, paid, deposit: P.depositFor(paid), discounts: before?.scholarship ? { full: 0, two: 0 } : planDiscounts(schema, app),
+    tuition, paid, deposit: P.depositFor(paid), discounts: plan,
     start: dates.start, end: dates.end, programRecordId: dates.recordId,
     holdUntil: new Date(now.getTime() + holdDays * DAY).toISOString(), at: now.toISOString(),
     discountUntil: new Date(now.getTime() + P.discountDays(schema) * DAY).toISOString(),
@@ -140,7 +143,9 @@ export function familyDiscounts(app, enrolment, schema, now = new Date()) {
   if (end && now >= new Date(end)) return { full: 0, two: 0 };
   const fixed = o.discounts || { full: o.payInFullDiscount || 0, two: 0 };
   const live = planDiscounts(schema, app);
-  return { full: Math.max(Number(fixed.full) || 0, live.full), two: Math.max(Number(fixed.two) || 0, live.two) };
+  // Came through a student's referral link: no pay-in-full discount (they have the friend discount).
+  const full = enrolment?.referral ? 0 : Math.max(Number(fixed.full) || 0, live.full);
+  return { full, two: Math.max(Number(fixed.two) || 0, live.two) };
 }
 
 const OPEN_ITEMS = ["scheduled", "failed", "needs_admissions", "due"];

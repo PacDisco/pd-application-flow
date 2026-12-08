@@ -1,0 +1,641 @@
+// Personal referral links for students and alumni.
+//
+//   apply.pacificdiscovery.org/referrals   a student enters their email; if
+//                                          they're on a Pacific Discovery trip
+//                                          (deposit paid or later) they get a
+//                                          sign-in link and then their own link
+//   apply.pacificdiscovery.org/r/<code>    the friend's invite page; it stores
+//                                          the code in the `pd_ref` cookie
+//                                          (.pacificdiscovery.org, 90 days,
+//                                          the most recent link wins)
+//
+// When that friend takes the quiz or starts an application, the code travels
+// in `attribution.ref`. The friend is recorded in `referrals` (source 'link'),
+// their HubSpot contact gets the pd_referred_by* properties and is associated
+// to the referrer ("Referred by"), and admissions is told to apply the friend
+// discount. The hourly sweep (apply-reminders.mjs) follows each friend; when
+// their tuition is PAID IN FULL the reward becomes "due" and admissions (and
+// the referrer) are emailed. (A deposit alone only moves them to "enrolled".) Rewards are paid by hand and marked paid in the
+// dashboard (Referral Form → Referral links). Nothing here moves money.
+//
+// Tables: MIGRATION-referral-links.sql (pd-dashboard).
+
+import { db } from "./db.mjs";
+import { newToken, hashToken, siteUrl } from "./http.mjs";
+import * as HS from "./hubspot.mjs";
+import * as R from "./routing.mjs";
+import { depositPaid } from "./deal-close.mjs";
+import { fullyPaid } from "./payments.mjs";
+import { totalPaidForDeal } from "./deal-payments.mjs";
+import { sendMail, alertRecipients, EMAIL_LOGO_URL } from "./notify.mjs";
+import { DEFAULT_SETTINGS, mergeSettings, fill, textVars, usd, cleanCode, newCode, slugName } from "../../../public/referral-links-kit.mjs";
+
+export { DEFAULT_SETTINGS, fill, textVars, cleanCode, newCode, slugName };
+
+export const LOGIN_TTL_MIN = 30;
+export const SESSION_TTL_DAYS = 30;
+export const SEND_LINK_TTL_DAYS = 7;
+export const COOKIE = "pd_ref";
+export const ASSOCIATION_LABEL = "Referred by";
+export const REFERRER_TYPE = "Student / alum (referral link)";
+const HUBSPOT_PORTAL_ID = process.env.HUBSPOT_PORTAL_ID || "3855728";
+
+// ── settings ────────────────────────────────────────────────────────────────
+
+let _settings = null;
+export function __resetSettings() { _settings = null; }
+
+/** Saved settings over the defaults, cached 30 s per warm container. */
+export async function settings({ fresh = false } = {}) {
+  if (!fresh && _settings && Date.now() - _settings.at < 30_000) return _settings.value;
+  let saved = {};
+  try { saved = (await db()`SELECT settings FROM referral_settings WHERE id = 'pd'`)[0]?.settings || {}; }
+  catch (err) { console.warn("[referral-links] settings read failed:", err.message); }
+  const value = mergeSettings(saved);
+  _settings = { at: Date.now(), value };
+  return value;
+}
+
+
+// ── codes ───────────────────────────────────────────────────────────────────
+
+/** Copies the referral code the browser sent onto the sanitized attribution. */
+export function withRef(attribution, raw) {
+  const ref = cleanCode(raw);
+  return ref ? { ...(attribution || {}), ref } : attribution;
+}
+
+export const linkFor = (code) => `${siteUrl()}/r/${code}`;
+
+export async function codeByEmail(email) {
+  return (await db().query(`SELECT * FROM referral_codes WHERE lower(email) = lower($1)`, [String(email || "")]))[0] || null;
+}
+export async function codeRow(code) {
+  const c = cleanCode(code);
+  return c ? (await db().query(`SELECT * FROM referral_codes WHERE code = $1`, [c]))[0] || null : null;
+}
+
+/** The person's code, created when they don't have one yet. */
+export async function ensureCode({ email, first, last, contactId = null, basis = null, createdBy = "self" }) {
+  const have = await codeByEmail(email);
+  if (have) {
+    if ((contactId && !have.hubspot_contact_id) || (basis && !have.basis) || (first && !have.first_name)) {
+      const rows = await db().query(
+        `UPDATE referral_codes SET hubspot_contact_id = COALESCE(hubspot_contact_id, $2), basis = COALESCE(basis, $3),
+                first_name = COALESCE(first_name, $4), last_name = COALESCE(last_name, $5) WHERE code = $1 RETURNING *`,
+        [have.code, contactId, basis, first || null, last || null]);
+      return rows[0];
+    }
+    return have;
+  }
+  for (let i = 0; i < 6; i++) {
+    const code = newCode(first);
+    const rows = await db().query(
+      `INSERT INTO referral_codes (code, email, first_name, last_name, hubspot_contact_id, basis, created_by)
+       VALUES ($1, lower($2), $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING RETURNING *`,
+      [code, email, first || null, last || null, contactId, basis, createdBy]);
+    if (rows[0]) return rows[0];
+    const again = await codeByEmail(email); // another request created it
+    if (again) return again;
+  }
+  throw new Error("Couldn't create a referral code.");
+}
+
+// ── who may have a link ────────────────────────────────────────────────────
+// A student whose deal is at Deposit Paid or later in a Pacific Discovery
+// program pipeline (not PD Applications, not lost/cancelled), or whose
+// pd-apply application has a deposit. Parents associated to a deal with the
+// Parent label (and no Student label) don't count. Anyone else can be added
+// by hand in the dashboard.
+
+export const STUDENT_STAGE = /deposit\s*(paid|received)|customer|closed\s*won|^won$|enrol+ed|alumni|on\s*program|travel+ing|returned|completed?$/i;
+export const NOT_STUDENT_STAGE = /lost|cancel|declin|withdr|refund/i;
+
+export function pdPipeline(pipe) {
+  if (!pipe || R.APPLICANT_PIPELINE.test(pipe.label || "")) return false;
+  const extra = String(process.env.REFERRAL_PIPELINES || "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+  const ids = Object.values(R.KNOWN_PIPELINE_IDS);
+  const names = Object.keys(R.KNOWN_PIPELINE_IDS).map((s) => s.toLowerCase());
+  const label = String(pipe.label || "").trim().toLowerCase();
+  return ids.includes(String(pipe.id)) || names.includes(label) || extra.includes(label) || extra.includes(String(pipe.id));
+}
+
+/** The stage that makes a deal count as "on a trip", or null. Pure (tested). */
+export function studentStage(pipe, stageId) {
+  if (!pdPipeline(pipe)) return null;
+  const stage = (pipe.stages || []).find((s) => String(s.id) === String(stageId));
+  if (!stage || NOT_STUDENT_STAGE.test(stage.label || "") || !STUDENT_STAGE.test(stage.label || "")) return null;
+  return stage;
+}
+
+/** Association rows → deal ids where this contact is the student (not only a parent). Pure (tested). */
+export function studentDealIds(assocResults) {
+  return (assocResults || []).filter((r) => {
+    const labels = (r.associationTypes || []).map((t) => String(t.label || "")).filter(Boolean);
+    const parentOnly = labels.some((l) => /parent|guardian/i.test(l)) && !labels.some((l) => /student/i.test(l));
+    return !parentOnly;
+  }).map((r) => String(r.toObjectId));
+}
+
+const hubspotOn = () => !!(process.env.HUBSPOT_TOKEN || process.env.HUBSPOT_API_KEY || process.env.HUBSPOT_PRIVATE_APP_TOKEN);
+
+/** A PD trip on this contact's deals → { basis, dealId } or null. */
+export async function contactTrip(contactId) {
+  const assoc = await HS.hs(`/crm/v4/objects/contacts/${contactId}/associations/deals?limit=100`);
+  const ids = studentDealIds(assoc?.results);
+  if (!ids.length) return null;
+  const [deals, pipes] = await Promise.all([HS.getDeals(ids), HS.dealPipelines()]);
+  for (const d of deals) {
+    const pipe = pipes.find((p) => String(p.id) === String(d.properties?.pipeline));
+    const stage = studentStage(pipe, d.properties?.dealstage);
+    if (stage) return { basis: `${d.properties?.pd_program || pipe.label} · ${stage.label}`, dealId: String(d.id) };
+  }
+  return null;
+}
+
+/**
+ * How far a referred friend's PD deals have got: "paid in full" (Closed Won,
+ * or the payments logged on the deal cover its amount), "enrolled" (Deposit
+ * Paid or later), or null. Pure (tested).
+ */
+export function dealProgress(deals, pipes) {
+  let best = null;
+  for (const d of deals || []) {
+    const pipe = (pipes || []).find((p) => String(p.id) === String(d.properties?.pipeline));
+    const stage = studentStage(pipe, d.properties?.dealstage);
+    if (!stage) continue;
+    const amount = Number(d.properties?.amount) || 0;
+    const { totalPaid } = totalPaidForDeal(d.properties || {});
+    const label = `${d.properties?.pd_program || pipe.label} · ${stage.label}`;
+    if (R.STAGES.closedWon.some((re) => re.test(stage.label)) || (amount > 0 && totalPaid >= amount - 0.5)) return { stage: "paid in full", basis: label };
+    best = best || { stage: "enrolled", basis: label };
+  }
+  return best;
+}
+
+export async function contactProgress(contactId) {
+  const assoc = await HS.hs(`/crm/v4/objects/contacts/${contactId}/associations/deals?limit=100`);
+  const ids = studentDealIds(assoc?.results);
+  if (!ids.length) return null;
+  const [deals, pipes] = await Promise.all([HS.getDeals(ids), HS.dealPipelines()]);
+  return dealProgress(deals, pipes);
+}
+
+/** { ok, basis, contactId, first, last } — never throws for "not found". */
+export async function eligibility(email) {
+  const e = String(email || "").trim().toLowerCase();
+  const have = await codeByEmail(e);
+  if (have) return have.active ? { ok: true, basis: have.basis, contactId: have.hubspot_contact_id, first: have.first_name, last: have.last_name, existing: true } : { ok: false, reason: "inactive" };
+  // pd-apply's own record: a deposit on an application under this email.
+  const apps = await db().query(
+    `SELECT program, term, first_name, last_name, enrolment, hubspot_contact_id FROM applications
+      WHERE lower(email) = $1 AND step1_at IS NOT NULL ORDER BY created_at DESC LIMIT 10`, [e]);
+  const paid = apps.find((a) => depositPaid(a.enrolment));
+  if (paid) return { ok: true, basis: `${paid.program || "Program"}${paid.term ? ` (${paid.term})` : ""} · deposit paid`, contactId: paid.hubspot_contact_id || null, first: paid.first_name, last: paid.last_name };
+  if (!hubspotOn()) return { ok: false, reason: "no deposit on record" };
+  await HS.checkPortal();
+  const c = await HS.findContactByEmail(e);
+  if (!c) return { ok: false, reason: "no HubSpot contact" };
+  const trip = await contactTrip(c.id);
+  if (!trip) return { ok: false, reason: "no PD trip on the contact's deals", contactId: String(c.id) };
+  return { ok: true, basis: trip.basis, contactId: String(c.id), first: c.properties?.firstname || "", last: c.properties?.lastname || "" };
+}
+
+// ── sign-in ─────────────────────────────────────────────────────────────────
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+/**
+ * Always answers the same way (so the page never reveals who is a student).
+ * Eligible → a sign-in link by email. Not eligible → an email saying so,
+ * with a reply-to admissions. Rate limited per email and per IP.
+ */
+export async function requestLogin({ email, ip }) {
+  const e = String(email || "").trim().toLowerCase();
+  if (!EMAIL_RE.test(e) || e.length > 200) throw Object.assign(new Error("Please enter a valid email address."), { status: 422 });
+  const st = await settings();
+  if (!st.enabled) throw Object.assign(new Error("Referral links are paused at the moment. Please check back soon."), { status: 503 });
+  const [{ byEmail }] = await db().query(`SELECT count(*)::int AS "byEmail" FROM referral_logins WHERE kind = 'login' AND lower(email) = $1 AND created_at > now() - interval '1 hour'`, [e]);
+  const [{ byIp }] = ip ? await db().query(`SELECT count(*)::int AS "byIp" FROM referral_logins WHERE kind = 'login' AND ip = $1 AND created_at > now() - interval '1 hour'`, [ip]) : [{ byIp: 0 }];
+  if (byEmail >= 5 || byIp >= 20) throw Object.assign(new Error("Too many requests. Please wait a while and try again."), { status: 429 });
+
+  let el;
+  try { el = await eligibility(e); }
+  catch (err) { console.error("[referral-links] eligibility:", err.message); throw Object.assign(new Error("We couldn't check that right now. Please try again in a few minutes."), { status: 503 }); }
+  if (!el.ok) {
+    // Logged as a login row with no code, so it still counts toward the rate limit.
+    await db().query(`INSERT INTO referral_logins (token_hash, kind, email, expires_at, ip) VALUES ($1, 'login', $2, now(), $3)`, [hashToken(newToken()), e, ip || null]);
+    if (el.reason !== "inactive") await sendMail(notFoundEmail(e)).catch((err) => console.error("[referral-links] not-found email:", err.message));
+    return { ok: true, sent: false, reason: el.reason };
+  }
+  const row = await ensureCode({ email: e, first: el.first, last: el.last, contactId: el.contactId, basis: el.basis });
+  const token = await loginToken(row, { ip, minutes: LOGIN_TTL_MIN });
+  await sendMail(loginEmail(row, token, st));
+  return { ok: true, sent: true, code: row.code };
+}
+
+async function loginToken(row, { ip = null, minutes = LOGIN_TTL_MIN } = {}) {
+  const token = newToken();
+  await db().query(
+    `INSERT INTO referral_logins (token_hash, kind, email, code, expires_at, ip) VALUES ($1, 'login', $2, $3, now() + ($4 || ' minutes')::interval, $5)`,
+    [hashToken(token), row.email, row.code, String(minutes), ip]);
+  return token;
+}
+
+/** One-time link → 30-day session token. */
+export async function exchangeLogin(token) {
+  const rows = await db().query(
+    `UPDATE referral_logins SET used_at = now()
+      WHERE token_hash = $1 AND kind = 'login' AND used_at IS NULL AND expires_at > now() AND code IS NOT NULL
+      RETURNING email, code`, [hashToken(String(token || ""))]);
+  if (!rows[0]) throw Object.assign(new Error("That sign-in link has expired or was already used. Enter your email to get a new one."), { status: 401 });
+  const row = await codeRow(rows[0].code);
+  if (!row?.active) throw Object.assign(new Error("This referral link has been turned off. Please contact admissions@pacificdiscovery.org."), { status: 403 });
+  const session = newToken();
+  await db().query(
+    `INSERT INTO referral_logins (token_hash, kind, email, code, expires_at) VALUES ($1, 'session', $2, $3, now() + ($4 || ' days')::interval)`,
+    [hashToken(session), row.email, row.code, String(SESSION_TTL_DAYS)]);
+  await db().query(`UPDATE referral_codes SET last_login_at = now() WHERE code = $1`, [row.code]);
+  return { session, profile: await profile(row) };
+}
+
+export async function bySession(session) {
+  if (!session) return null;
+  const rows = await db().query(
+    `SELECT c.* FROM referral_logins l JOIN referral_codes c ON c.code = l.code
+      WHERE l.token_hash = $1 AND l.kind = 'session' AND l.expires_at > now()`, [hashToken(String(session))]);
+  return rows[0] || null;
+}
+
+const STAGE_LABEL = {
+  lead: "Interested", applied: "Started an application", "application complete": "Applied",
+  enrolled: "Enrolled", "paid in full": "Enrolled and paid", withdrawn: "Not going ahead", duplicate: "Referred by someone else first",
+};
+const initial = (s) => (s ? `${String(s).trim()[0].toUpperCase()}.` : "");
+
+/** What the referrer sees: their link, the wording, and their friends (first name + initial only). */
+export async function profile(row) {
+  const st = await settings();
+  const link = linkFor(row.code);
+  const vars = textVars(st, { link, name: row.first_name || "", referrer: row.first_name || "A friend" });
+  const refs = await db().query(
+    `SELECT referred_first_name, referred_last_name, stage, reward_status, reward_amount, created_at FROM referrals
+      WHERE source = 'link' AND ref_code = $1 AND stage IS DISTINCT FROM 'self' ORDER BY created_at DESC LIMIT 100`, [row.code]);
+  return {
+    code: row.code, link, firstName: row.first_name || "", active: row.active,
+    intro: fill(st.referrerIntro, vars), shareMessage: fill(st.shareMessage, vars), smallPrint: fill(st.smallPrint, vars),
+    reward: vars.reward, discount: vars.discount, clicks: row.clicks || 0,
+    referrals: refs.map((r) => ({
+      name: `${r.referred_first_name || "Someone"} ${initial(r.referred_last_name)}`.trim(),
+      stage: STAGE_LABEL[r.stage] || "Interested",
+      reward: r.reward_status === "paid" ? "Paid" : r.reward_status === "due" ? "On its way" : "",
+      at: r.created_at,
+    })),
+  };
+}
+
+/** The friend's invite page. Counts a view. null when the code is unknown or off. */
+export async function invite(code, { count = true } = {}) {
+  const row = await codeRow(code);
+  const st = await settings();
+  if (!row?.active || !st.enabled) return null;
+  if (count) await db().query(`UPDATE referral_codes SET clicks = clicks + 1, last_click_at = now() WHERE code = $1`, [row.code]);
+  const referrer = `${row.first_name || "A friend"}${row.last_name ? ` ${initial(row.last_name)}` : ""}`.trim();
+  const vars = textVars(st, { referrer, link: linkFor(row.code) });
+  return {
+    code: row.code, referrer, firstName: row.first_name || "",
+    headline: fill(st.inviteHeadline, vars), body: fill(st.inviteBody, vars), smallPrint: fill(st.smallPrint, vars),
+    discount: st.friendDiscount > 0 ? vars.discount : "",
+  };
+}
+
+// ── friends ─────────────────────────────────────────────────────────────────
+
+/**
+ * Record (or update) the friend's referral row. Idempotent per (code, email).
+ * Returns the row, or { skipped } when the code is unknown/off or it's a self-referral.
+ */
+export async function recordFriend({ code, email, first, last, applicationId = null, quizResponseId = null, attribution = null }) {
+  const row = await codeRow(code);
+  const friend = String(email || "").trim().toLowerCase();
+  if (!row || !row.active || !friend) return { skipped: "unknown or inactive code" };
+  if (friend === String(row.email).toLowerCase()) return { skipped: "self-referral" };
+  const st = await settings();
+  // Already credited to someone else's link → recorded, never rewarded.
+  const other = (await db().query(
+    `SELECT ref_code FROM referrals WHERE source = 'link' AND lower(referred_email) = $1 AND ref_code <> $2
+        AND stage IS DISTINCT FROM 'duplicate' ORDER BY created_at LIMIT 1`, [friend, row.code]))[0];
+  const stage = other ? "duplicate" : applicationId ? "applied" : "lead";
+  const rows = await db().query(
+    `INSERT INTO referrals (source, ref_code, referrer_type, referrer_email, referrer_first_name, referrer_last_name,
+        referred_email, referred_first_name, referred_last_name, application_id, quiz_response_id, attribution,
+        stage, stage_at, reward_status, friend_discount, reward_note, referrer_contact_id, sync)
+     VALUES ('link', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now(), $13, $14, $15, $16, '{}'::jsonb)
+     ON CONFLICT (ref_code, lower(referred_email)) WHERE source = 'link' DO UPDATE SET
+        application_id      = COALESCE(referrals.application_id, EXCLUDED.application_id),
+        quiz_response_id    = COALESCE(referrals.quiz_response_id, EXCLUDED.quiz_response_id),
+        referred_first_name = COALESCE(referrals.referred_first_name, EXCLUDED.referred_first_name),
+        referred_last_name  = COALESCE(referrals.referred_last_name, EXCLUDED.referred_last_name),
+        stage    = CASE WHEN referrals.stage = 'lead' AND EXCLUDED.application_id IS NOT NULL THEN 'applied' ELSE referrals.stage END,
+        stage_at = CASE WHEN referrals.stage = 'lead' AND EXCLUDED.application_id IS NOT NULL THEN now() ELSE referrals.stage_at END
+     RETURNING *`,
+    [row.code, REFERRER_TYPE, row.email, row.first_name, row.last_name, friend, first || null, last || null,
+      applicationId, quizResponseId, JSON.stringify(attribution || {}), stage, other ? "void" : "none",
+      st.friendDiscount, other ? `Already referred through ${other.ref_code}` : null, row.hubspot_contact_id]);
+  return rows[0];
+}
+
+async function patchReferral(id, sync = {}, cols = {}) {
+  const sets = ["sync = COALESCE(sync, '{}'::jsonb) || $2::jsonb"];
+  const vals = [id, JSON.stringify(sync)];
+  for (const [k, v] of Object.entries(cols)) {
+    if (!["referred_contact_id", "referrer_contact_id", "referred_existed", "application_id", "stage", "stage_at", "checked_at"].includes(k)) continue;
+    vals.push(v); sets.push(`${k} = $${vals.length}`);
+  }
+  return (await db().query(`UPDATE referrals SET ${sets.join(", ")} WHERE id = $1 RETURNING *`, vals))[0];
+}
+
+const ok = (extra = {}) => ({ ok: true, at: new Date().toISOString(), ...extra });
+const fail = (err) => ({ ok: false, at: new Date().toISOString(), error: String(err?.message || err).slice(0, 300) });
+const today = () => new Date().toISOString().slice(0, 10);
+
+/** Friend's contact ← referral properties + "Referred by" association; referrer ← code + log line. */
+export async function linkInHubSpot(ref, friendContactId) {
+  const code = await codeRow(ref.ref_code);
+  const out = {};
+  const cols = { referred_contact_id: String(friendContactId) };
+  // Referrer's contact.
+  let referrerId = ref.referrer_contact_id || code?.hubspot_contact_id || null;
+  if (!referrerId) {
+    const c = await HS.findContactByEmail(ref.referrer_email).catch(() => null);
+    referrerId = c ? String(c.id) : null;
+    if (referrerId) await db().query(`UPDATE referral_codes SET hubspot_contact_id = $2 WHERE code = $1 AND hubspot_contact_id IS NULL`, [ref.ref_code, referrerId]);
+  }
+  if (referrerId) cols.referrer_contact_id = referrerId;
+
+  // Friend: never take over someone else's referral.
+  try {
+    const cur = await HS.getContact(friendContactId, ["pd_referred_by_email", "createdate"]);
+    const prev = String(cur?.properties?.pd_referred_by_email || "").toLowerCase();
+    cols.referred_existed = !!cur?.properties?.createdate && new Date(cur.properties.createdate) < new Date(new Date(ref.created_at).getTime() - 10 * 60 * 1000);
+    if (prev && prev !== String(ref.referrer_email).toLowerCase()) out.referred = ok({ skipped: `already referred by ${prev}` });
+    else if (ref.stage === "duplicate") out.referred = ok({ skipped: "credited to an earlier link" });
+    else {
+      const name = `${ref.referrer_first_name || ""} ${ref.referrer_last_name || ""}`.trim() || ref.referrer_email;
+      const r = await HS.patchContact(friendContactId, {
+        pd_referred_by: name, pd_referred_by_email: ref.referrer_email, pd_referrer_type: REFERRER_TYPE,
+        pd_referral_date: today(), pd_referred_by_code: ref.ref_code,
+        pd_referral_details: `Referral link ${linkFor(ref.ref_code)}${Number(ref.friend_discount) > 0 ? ` · friend discount ${usd(ref.friend_discount)}` : ""}`,
+      });
+      out.referred = ok({ dropped: r?.dropped });
+    }
+  } catch (err) { out.referred = fail(err); }
+
+  if (referrerId && out.referred?.ok && !out.referred.skipped) {
+    try {
+      const label = await HS.findLabel("contacts", "contacts", ASSOCIATION_LABEL, /referred\s*by/i);
+      await HS.associate("contacts", friendContactId, "contacts", referrerId, label);
+      out.association = ok({ label: label?.label || "(unlabelled — create the “Referred by” label in the dashboard)" });
+    } catch (err) { out.association = fail(err); }
+    try {
+      const cur = await HS.getContact(referrerId, ["pd_referrals_made", "pd_referral_code"]);
+      const made = String(cur?.properties?.pd_referrals_made || "");
+      const line = `${today()}: ${`${ref.referred_first_name || ""} ${ref.referred_last_name || ""}`.trim() || ref.referred_email} <${ref.referred_email}> (link)`;
+      const props = { pd_referral_code: ref.ref_code };
+      if (!made.includes(`<${ref.referred_email}>`)) props.pd_referrals_made = [made.trim(), line].filter(Boolean).join("\n").slice(-60000);
+      const r = await HS.patchContact(referrerId, props);
+      out.referrer = ok({ dropped: r?.dropped });
+    } catch (err) { out.referrer = fail(err); }
+  }
+  return patchReferral(ref.id, out, cols);
+}
+
+/** Admissions: "this applicant came through X's link — apply the discount". Once per referral. */
+async function alertAdmissionsOfApplicant(ref, app) {
+  if (ref.sync?.alert?.ok || ref.stage === "duplicate") return ref;
+  const st = await settings();
+  const to = notifyList(st);
+  if (!to.length) return ref;
+  const name = `${app.first_name || ""} ${app.last_name || ""}`.trim() || app.email;
+  const by = `${ref.referrer_first_name || ""} ${ref.referrer_last_name || ""}`.trim() || ref.referrer_email;
+  const lines = [
+    `${name} (${app.email}) started an application through ${by}'s referral link (${ref.ref_code}).`,
+    app.program ? `Program: ${app.program}${app.term ? ` (${app.term})` : ""}` : "",
+    Number(ref.friend_discount) > 0 ? `Friend discount: ${usd(ref.friend_discount)}. Take it off the HubSpot deal amount before you accept them, so the acceptance page and payment plan use the reduced price.` : "",
+    "They won't be offered the pay-in-full discount (the referral discount replaces it). The two-instalment discount still applies.",
+    `Referrer reward: ${usd(st.referrerReward)} once their tuition is paid in full. The dashboard will flag it.`,
+  ].filter(Boolean);
+  try {
+    await sendMail(adminEmail(to, `Referral: ${name} — via ${by}`, lines, { replyTo: app.email, dealId: app.hubspot_deal_id }));
+    return patchReferral(ref.id, { alert: ok({ to }) });
+  } catch (err) { return patchReferral(ref.id, { alert: fail(err) }); }
+}
+
+/**
+ * The application came through a credited referral link → recorded on its
+ * enrolment, which turns off the pay-in-full discount (enrol.mjs
+ * familyDiscounts / makeOffer). Duplicates (credited to someone else) aren't marked.
+ */
+export async function markApplicationReferred(appId, ref) {
+  if (!appId || !ref || ref.stage === "duplicate" || ref.reward_status === "void") return false;
+  const rows = await db().query(
+    `UPDATE applications SET enrolment = COALESCE(enrolment, '{}'::jsonb) || jsonb_build_object('referral', $2::jsonb), updated_at = now()
+      WHERE id = $1 AND NOT (COALESCE(enrolment, '{}'::jsonb) ? 'referral') RETURNING id`,
+    [appId, JSON.stringify({ code: ref.ref_code, referralId: ref.id, friendDiscount: Number(ref.friend_discount) || 0, at: new Date().toISOString() })]);
+  return rows.length > 0;
+}
+
+/** From the application sync: record, link in HubSpot, tell admissions. */
+export async function syncForApplication(app, { hubspot = true } = {}) {
+  const code = app.attribution?.ref;
+  if (!code) return { skipped: "no referral code" };
+  let ref = await recordFriend({ code, email: app.email, first: app.first_name, last: app.last_name, applicationId: app.id, attribution: app.attribution });
+  if (ref.skipped) return ref;
+  await markApplicationReferred(app.id, ref);
+  if (hubspot && app.hubspot_contact_id && !ref.sync?.referred?.ok) ref = await linkInHubSpot(ref, app.hubspot_contact_id);
+  ref = await alertAdmissionsOfApplicant(ref, app);
+  return { id: ref.id, code: ref.ref_code, stage: ref.stage, referred: ref.sync?.referred?.ok ? "ok" : ref.sync?.referred?.error || "pending" };
+}
+
+/** From the quiz sync. */
+export async function syncForQuiz(resp, contactId) {
+  const code = resp.attribution?.ref;
+  if (!code) return { skipped: "no referral code" };
+  let ref = await recordFriend({ code, email: resp.email, first: resp.first_name, last: resp.last_name, quizResponseId: resp.id, attribution: resp.attribution });
+  if (ref.skipped) return ref;
+  if (contactId && !ref.sync?.referred?.ok) ref = await linkInHubSpot(ref, contactId);
+  return { id: ref.id, code: ref.ref_code, stage: ref.stage };
+}
+
+// ── hourly sweep: follow each friend; deposit → reward due ─────────────────
+
+export const SWEEP_LIMIT = 40;
+
+/** Where a friend's application has got to. Pure (tested). */
+export function stageFromApplication(app) {
+  if (!app) return null;
+  if (fullyPaid(app.enrolment)) return "paid in full";
+  if (depositPaid(app.enrolment)) return "enrolled";
+  if (app.status === "withdrawn") return "withdrawn";
+  if (app.step2_at) return "application complete";
+  if (app.step1_at) return "applied";
+  return "lead";
+}
+
+export async function runSweep({ log = console, limit = SWEEP_LIMIT, ids = null } = {}) {
+  const out = { checked: 0, advanced: 0, due: 0, failed: 0 };
+  let rows;
+  try {
+    rows = await db().query(
+      `SELECT * FROM referrals
+        WHERE source = 'link' AND reward_status = 'none' AND stage NOT IN ('duplicate', 'self')
+          AND created_at > now() - interval '18 months'
+          AND ($2::uuid[] IS NOT NULL OR checked_at IS NULL OR checked_at < now() - interval '50 minutes')
+          AND ($2::uuid[] IS NULL OR id = ANY($2::uuid[]))
+        ORDER BY checked_at NULLS FIRST, created_at LIMIT $1`, [limit, ids && ids.length ? ids : null]);
+  } catch (err) {
+    if (/referral|column/.test(err.message)) { out.off = "run MIGRATION-referral-links.sql"; return out; }
+    throw err;
+  }
+  if (!rows.length) return out;
+  const st = await settings({ fresh: true });
+  let pipesOk = hubspotOn();
+  for (const ref of rows) {
+    out.checked++;
+    try {
+      const app = ref.application_id
+        ? (await db().query(`SELECT * FROM applications WHERE id = $1`, [ref.application_id]))[0]
+        : (await db().query(`SELECT * FROM applications WHERE lower(email) = $1 AND step1_at IS NOT NULL ORDER BY (enrolment ? 'deposit') DESC, created_at DESC LIMIT 1`, [String(ref.referred_email).toLowerCase()]))[0];
+      let stage = stageFromApplication(app) || ref.stage || "lead";
+      let basis = stage === "paid in full" ? "paid in full in pd-apply" : null;
+      // Payments recorded only in HubSpot (older flow, wires logged on the deal, Closed Won by hand).
+      const contactId = ref.referred_contact_id || app?.hubspot_contact_id;
+      if (stage !== "paid in full" && pipesOk && contactId) {
+        try {
+          const pr = await contactProgress(contactId);
+          if (pr && (pr.stage === "paid in full" || !["enrolled", "paid in full"].includes(stage))) { stage = pr.stage; basis = pr.basis; }
+        } catch (err) { log.warn?.("[referral sweep] HubSpot:", err.message); if (err.status === 401 || err.status === 403) pipesOk = false; }
+      }
+      const cols = { checked_at: new Date().toISOString() };
+      if (app && !ref.application_id) { cols.application_id = app.id; await markApplicationReferred(app.id, ref); }
+      if (stage !== ref.stage) { cols.stage = stage; cols.stage_at = new Date().toISOString(); out.advanced++; }
+      let next = await patchReferral(ref.id, {}, cols);
+      // The reward is earned when the friend's tuition is paid in full.
+      if (stage === "paid in full") {
+        const claimed = (await db().query(
+          `UPDATE referrals SET reward_status = 'due', reward_due_at = now(), reward_amount = $2,
+              friend_discount = COALESCE(friend_discount, $3)
+            WHERE id = $1 AND reward_status = 'none' RETURNING *`, [ref.id, st.referrerReward, st.friendDiscount]))[0];
+        if (claimed) { out.due++; next = claimed; await rewardDueEmails(next, app, st, basis, log); }
+      }
+    } catch (err) {
+      out.failed++;
+      log.error?.("[referral sweep]", ref.id, err.message);
+      await db().query(`UPDATE referrals SET checked_at = now(), sync = COALESCE(sync, '{}'::jsonb) || $2::jsonb WHERE id = $1`, [ref.id, JSON.stringify({ sweep: fail(err) })]).catch(() => {});
+    }
+  }
+  return out;
+}
+
+async function rewardDueEmails(ref, app, st, basis, log) {
+  const friend = `${ref.referred_first_name || ""} ${ref.referred_last_name || ""}`.trim() || ref.referred_email;
+  const by = `${ref.referrer_first_name || ""} ${ref.referrer_last_name || ""}`.trim() || ref.referrer_email;
+  const sync = {};
+  const to = notifyList(st);
+  if (to.length) {
+    try {
+      await sendMail(adminEmail(to, `Referral reward due: ${by} (${usd(ref.reward_amount)})`, [
+        `${friend} has paid their tuition in full${basis ? ` (${basis})` : ""}. They came through ${by}'s referral link (${ref.ref_code}).`,
+        `Pay ${by} <${ref.referrer_email}> the ${usd(ref.reward_amount)} referral reward, then mark it paid in the dashboard: Referral Form → Referral links.`,
+        Number(ref.friend_discount) > 0 ? `Check that ${friend}'s ${usd(ref.friend_discount)} friend discount is on their HubSpot deal.` : "",
+      ].filter(Boolean), { replyTo: ref.referrer_email, dealId: app?.hubspot_deal_id }));
+      sync.dueAlert = ok({ to });
+    } catch (err) { log.error?.("[referral sweep] admin email:", err.message); sync.dueAlert = fail(err); }
+  }
+  if (st.emailReferrerOnEnrol) {
+    try { await sendMail(referrerEnrolledEmail(ref, st)); sync.referrerEmail = ok(); }
+    catch (err) { log.error?.("[referral sweep] referrer email:", err.message); sync.referrerEmail = fail(err); }
+  }
+  await patchReferral(ref.id, sync);
+}
+
+// ── emails ──────────────────────────────────────────────────────────────────
+
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const from = () => `"Pacific Discovery" <${process.env.SMTP_USER}>`;
+const ADMISSIONS = "admissions@pacificdiscovery.org";
+
+export function notifyList(st) {
+  const own = String(st?.notifyEmails || "").split(",").map((s) => s.trim()).filter((s) => EMAIL_RE.test(s));
+  return own.length ? own : alertRecipients();
+}
+
+function shell(inner) {
+  return `<div style="font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:1.55;color:#2f2f2f;max-width:560px;margin:0 auto">
+  ${EMAIL_LOGO_URL ? `<p><img src="${esc(EMAIL_LOGO_URL)}" alt="Pacific Discovery" width="150" style="display:block;height:auto"></p>` : ""}${inner}
+  <p style="font-size:12px;color:#6b7378;margin-top:28px">Pacific Discovery · Questions? Reply to this email or write to ${ADMISSIONS}.</p></div>`;
+}
+const button = (href, label) => `<p style="margin:22px 0"><a href="${esc(href)}" style="background:#288195;color:#fff;text-decoration:none;padding:12px 20px;border-radius:8px;font-weight:bold;display:inline-block">${esc(label)}</a></p>`;
+
+export function loginEmail(row, token, st, { days = 0 } = {}) {
+  const url = `${siteUrl()}/referrals?login=${encodeURIComponent(token)}`;
+  const hi = row.first_name ? `Hi ${row.first_name},` : "Hi,";
+  const valid = days ? `${days} days` : `${LOGIN_TTL_MIN} minutes`;
+  const vars = textVars(st, { link: linkFor(row.code) });
+  return {
+    from: from(), to: row.email, replyTo: ADMISSIONS,
+    subject: "Your Pacific Discovery referral link",
+    text: `${hi}\n\nOpen this link to see your personal referral link and the friends you've referred (it works for ${valid}):\n${url}\n\nYour referral link: ${linkFor(row.code)}\n\nWhen someone you refer enrolls, you get ${vars.reward} and they get ${vars.discount} off tuition.\n\nPacific Discovery`,
+    html: shell(`<p>${esc(hi)}</p><p>Open your referral page to copy your personal link, share it, and see who you've referred.</p>${button(url, "Open my referral page")}
+      <p style="font-size:13px;color:#6b7378">This button works for ${esc(valid)}. Your link itself never expires: <a href="${esc(linkFor(row.code))}">${esc(linkFor(row.code))}</a></p>`),
+  };
+}
+
+export function notFoundEmail(email) {
+  return {
+    from: from(), to: email, replyTo: ADMISSIONS,
+    subject: "Your Pacific Discovery referral link",
+    text: `Hi,\n\nSomeone (hopefully you) asked for a Pacific Discovery referral link for this email address. We couldn't find a Pacific Discovery trip under it.\n\nIf you traveled with us using a different email, try that one at ${siteUrl()}/referrals. Or just reply to this email and we'll set your link up.\n\nPacific Discovery`,
+    html: shell(`<p>Hi,</p><p>Someone (hopefully you) asked for a Pacific Discovery referral link for this email address. We couldn't find a Pacific Discovery trip under it.</p>
+      <p>If you traveled with us using a different email, <a href="${esc(siteUrl())}/referrals">try that one</a>. Or just reply to this email and we'll set your link up.</p>`),
+  };
+}
+
+export function referrerEnrolledEmail(ref, st) {
+  const hi = ref.referrer_first_name ? `Hi ${ref.referrer_first_name},` : "Hi,";
+  const friend = ref.referred_first_name || "Your friend";
+  const reward = fill(st.rewardLabel || "{reward}", { reward: usd(ref.reward_amount ?? st.referrerReward) });
+  return {
+    from: from(), to: ref.referrer_email, replyTo: ADMISSIONS,
+    subject: `${friend} is going with Pacific Discovery!`,
+    text: `${hi}\n\n${friend} is all set for their Pacific Discovery program, and they came through your referral link. Thank you! Your ${reward} thank-you is on its way; our team will be in touch about how you'd like to receive it.\n\nYour link still works, so keep sharing: ${linkFor(ref.ref_code)}\n\nPacific Discovery`,
+    html: shell(`<p>${esc(hi)}</p><p><strong>${esc(friend)}</strong> is all set for their Pacific Discovery program, and they came through your referral link. Thank you!</p>
+      <p>Your ${esc(reward)} thank-you is on its way; our team will be in touch about how you'd like to receive it.</p>
+      <p>Your link still works, so keep sharing: <a href="${esc(linkFor(ref.ref_code))}">${esc(linkFor(ref.ref_code))}</a></p>`),
+  };
+}
+
+export function sendLinkEmail(row, token, st) { return loginEmail(row, token, st, { days: SEND_LINK_TTL_DAYS }); }
+
+function adminEmail(to, subject, lines, { replyTo = null, dealId = null } = {}) {
+  const dash = `${(process.env.DASHBOARD_URL || "https://dashboard.pacificdiscovery.org").replace(/\/+$/, "")}/apply-form/referral.html#links`;
+  const links = [["Referral links dashboard", dash]];
+  if (dealId) links.unshift(["Open deal in HubSpot", `https://app.hubspot.com/contacts/${HUBSPOT_PORTAL_ID}/record/0-3/${dealId}`]);
+  return {
+    from: `"${process.env.SMTP_FROM_NAME || "Pacific Discovery Applications"}" <${process.env.SMTP_USER}>`,
+    to: to.join(", "), ...(replyTo ? { replyTo } : {}), subject,
+    text: [...lines, "", ...links.map(([k, u]) => `${k}: ${u}`)].join("\n"),
+    html: `<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;color:#2f2f2f;max-width:620px">${lines.map((l) => `<p style="margin:0 0 8px">${esc(l)}</p>`).join("")}
+      <p>${links.map(([k, u]) => `<a href="${esc(u)}" style="color:#288195;margin-right:16px">${esc(k)}</a>`).join("")}</p></div>`,
+  };
+}
+
+/** Dashboard "Email them their link": a sign-in link valid for 7 days. */
+export async function sendLinkTo(code) {
+  const row = await codeRow(code);
+  if (!row) throw Object.assign(new Error("Unknown code."), { status: 404 });
+  if (!row.active) throw Object.assign(new Error("This link is turned off. Turn it on first."), { status: 409 });
+  const token = await loginToken(row, { minutes: SEND_LINK_TTL_DAYS * 24 * 60 });
+  await sendMail(sendLinkEmail(row, token, await settings({ fresh: true })));
+  return { ok: true, to: row.email };
+}

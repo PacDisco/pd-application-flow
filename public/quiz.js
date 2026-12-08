@@ -43,7 +43,8 @@ function attribution() {
   try { c = window.PDAttribution?.get?.() || {}; } catch { /* blocked */ }
   const page = url.searchParams.get('page');
   return { ...flat, landing: page || `${url.origin}${url.pathname}`, referrer: document.referrer || undefined, first: c.f || null, last: c.l || null,
-    hutk: readCookie('hubspotutk'), ads: adCookies(), pageUri: page && /^https?:/.test(page) ? page : `${url.origin}${url.pathname}`, pageName: document.title };
+    hutk: readCookie('hubspotutk'), ads: adCookies(), pageUri: page && /^https?:/.test(page) ? page : `${url.origin}${url.pathname}`, pageName: document.title,
+    ref: readCookie('pd_ref') || undefined }; // a student's referral code (/r/<code>)
 }
 
 function adCookies() {

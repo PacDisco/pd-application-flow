@@ -4,12 +4,15 @@
 //   • "finish your application" emails to students who started but never sent
 //     the full application (_lib/start-reminders.mjs; on unless switched off);
 //   • withdrawn applications → HubSpot deal to Closed Lost / Cancelled
-//     (_lib/deal-close.mjs).
+//     (_lib/deal-close.mjs);
+//   • referral links: follow each referred friend; deposit paid → reward due
+//     (_lib/referral-links.mjs).
 // Each part runs on its own, so one failing doesn't stop the others.
 import { publishedSchema } from "./_lib/db.mjs";
 import { runReminders } from "./_lib/reminders.mjs";
 import { runStartReminders } from "./_lib/start-reminders.mjs";
 import { closeWithdrawnDeals } from "./_lib/deal-close.mjs";
+import { runSweep as referralSweep } from "./_lib/referral-links.mjs";
 
 export const config = { schedule: "@hourly" };
 
@@ -26,4 +29,5 @@ export default async () => {
     await run("start-reminders", () => runStartReminders({ schema }));
   }
   await run("close-withdrawn", () => closeWithdrawnDeals());
+  await run("referral-sweep", () => referralSweep());
 };

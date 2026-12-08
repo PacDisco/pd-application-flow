@@ -6,6 +6,7 @@ import * as Q from "../../../public/quiz-kit.mjs";
 import * as HSF from "./hsforms.mjs";
 import * as HS from "./hubspot.mjs";
 import SEED from "./quiz-seed.mjs";
+import { syncForQuiz } from "./referral-links.mjs";
 
 let _cache = null;
 const TTL = 30 * 1000;
@@ -84,7 +85,13 @@ export async function syncQuiz(id, { schema, inline = false, force = false } = {
       form: { ok: out.formOk, error: out.formError || undefined, at: new Date().toISOString() },
       hubspot: { ok: true, at: new Date().toISOString(), dropped: out.dropped, note: out.note, waited: out.waited },
     }, out.contactId);
-    return { ok: true, contactId: out.contactId, form: out.formOk, formError: out.formError };
+    // Came through a student's referral link → link the two contacts in HubSpot.
+    let referral;
+    if (r.attribution?.ref) {
+      try { referral = await syncForQuiz(r, out.contactId); await setSync(r.id, { referral: { ok: true, at: new Date().toISOString() } }); }
+      catch (err) { console.error("[quiz sync] referral:", err.message); referral = { error: err.message }; await setSync(r.id, { referral: { ok: false, error: err.message.slice(0, 300), at: new Date().toISOString() } }); }
+    }
+    return { ok: true, contactId: out.contactId, form: out.formOk, formError: out.formError, referral };
   } catch (err) {
     console.error("[quiz sync]", err.message);
     await setSync(r.id, { hubspot: { ok: false, error: err.message.slice(0, 500), at: new Date().toISOString() } });

@@ -38,6 +38,11 @@ function transport() {
   return _transport;
 }
 
+/** Plain send through the same mailbox (referral links use it). */
+export async function sendMail(msg) {
+  return transport().sendMail(msg);
+}
+
 /**
  * Send a family email with open/click tracking (_lib/email-tracking.mjs).
  * The tracked HTML only goes to the family; callers keep the untracked copy

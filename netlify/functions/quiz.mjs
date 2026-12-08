@@ -11,6 +11,7 @@ import { json, readJson, errorResponse, serviceOk } from "./_lib/http.mjs";
 import * as K from "../../public/form-kit.mjs";
 import * as Q from "../../public/quiz-kit.mjs";
 import { sanitizeAttribution } from "../../public/attribution-kit.mjs";
+import { withRef, recordFriend } from "./_lib/referral-links.mjs";
 import { publishedQuiz, createResponse, triggerQuizSync, syncQuiz } from "./_lib/quiz.mjs";
 import { trackQuiz, cleanEventId } from "./_lib/tracking.mjs";
 
@@ -52,9 +53,14 @@ async function submit(req, context) {
   }
   const clean = { ...a.clean, ...b.clean };
   const scored = Q.scoreQuiz(schema, clean);
-  const row = await createResponse({ schema, rev, clean, scored, attribution: sanitizeAttribution(body.attribution), ip, userAgent: req.headers.get("user-agent") });
+  const row = await createResponse({ schema, rev, clean, scored, attribution: withRef(sanitizeAttribution(body.attribution), body.attribution?.ref), ip, userAgent: req.headers.get("user-agent") });
   // HubSpot sync and the Meta Conversions API "Lead" run side by side (the
   // CAPI call never throws and gives up after 3 s).
+  // Came through a student's referral link → recorded now; HubSpot is linked by the sync.
+  if (row.attribution?.ref) {
+    await recordFriend({ code: row.attribution.ref, email: row.email, first: row.first_name, last: row.last_name, quizResponseId: row.id, attribution: row.attribution })
+      .catch((err) => console.warn("[quiz] referral:", err.message));
+  }
   await Promise.allSettled([triggerQuizSync(row.id, { schema }), trackQuiz(row, { eventId: cleanEventId(body.eventId) })]);
   const result = Q.archetypeByKey(schema, scored.archetype);
   return json({ id: row.id, archetype: scored.archetype, result, ranked: schema.settings?.showScores ? scored.ranked : undefined });

@@ -1,0 +1,85 @@
+// node test/referral.smoke.mjs — the referral pages in Chromium (desktop + mobile):
+// ask for a link, the student's page, the friend's invite page and the pd_ref
+// cookie reaching the application. Needs TEST_PG_URL (as referral-links.test.mjs).
+// SHOTS=dir saves screenshots.
+import assert from 'node:assert/strict';
+import { readFileSync, mkdirSync } from 'node:fs';
+import { chromium } from 'playwright';
+import { setupDb, fakeUpstreams, startServer } from './harness.mjs';
+
+Object.assign(process.env, { HUBSPOT_TOKEN: 'x', JOTFORM_API_KEY: 'x', JOTFORM_MIRROR: 'off', HUBSPOT_SYNC: 'off', SMTP_USER: 'apply@pacificdiscovery.org', SMTP_PASS: 'x', APPLY_SITE_URL: 'http://localhost:8897' });
+delete process.env.URL; delete process.env.APPLY_SERVICE_KEY;
+const schema = JSON.parse(readFileSync(new URL('../scripts/seed-schema.json', import.meta.url)));
+const { pool } = await setupDb(schema);
+await pool.query('TRUNCATE referral_logins, referral_codes, referrals CASCADE');
+const up = fakeUpstreams();
+up.crm.contacts.set('900', { id: '900', properties: { email: 'sam.alum@example.com', firstname: 'Sam', lastname: 'Rivera' } });
+up.crm.deals.set('950', { id: '950', properties: { pipeline: '74958084', dealstage: 'f9d', pd_program: 'South America Semester' } });
+up.crm.assoc.set('900', ['950']);
+const mails = [];
+(await import('../netlify/functions/_lib/notify.mjs')).__setTransport({ sendMail: async (m) => { mails.push(m); return {}; } });
+const server = await startServer(8897);
+const browser = await chromium.launch({ executablePath: process.env.PW_CHROMIUM || undefined });
+const shots = process.env.SHOTS; if (shots) mkdirSync(shots, { recursive: true });
+const shot = async (page, name) => { if (shots) await page.screenshot({ path: `${shots}/${name}.png`, fullPage: true }); };
+const base = 'http://localhost:8897';
+let n = 0; const t = async (name, fn) => { await fn(); n++; console.log('  ✓', name); };
+const errors = [];
+
+for (const [label, viewport] of [['desktop', { width: 1280, height: 900 }], ['mobile', { width: 390, height: 844 }]]) {
+  const ctx = await browser.newContext({ viewport });
+  const page = await ctx.newPage();
+  page.on('pageerror', (e) => errors.push(`${label}: ${e.message}`));
+  await t(`${label}: ask for a link → check your email`, async () => {
+    await page.goto(`${base}/referrals`);
+    await page.getByLabel('Your email').fill('sam.alum@example.com');
+    await shot(page, `${label}-1-ask`);
+    await page.getByRole('button', { name: 'Email me my link' }).click();
+    await page.getByRole('heading', { name: 'Check your email' }).waitFor();
+  });
+  await t(`${label}: sign-in link → personal page with link + share buttons`, async () => {
+    const m = [...mails].reverse().find((x) => x.to === 'sam.alum@example.com');
+    const login = /(\/referrals\?login=[\w-]+)/.exec(m.text)[1];
+    await page.goto(`${base}${login}`);
+    await page.getByRole('heading', { name: /Hi Sam/ }).waitFor();
+    const link = await page.locator('#link').textContent();
+    assert.match(link, /\/r\/sam-[a-z2-9]{4}$/);
+    assert.equal(new URL(page.url()).search, '', 'token removed from the address bar');
+    assert.match(await page.locator('#wa').getAttribute('href'), /^https:\/\/wa\.me\/\?text=.*%2Fr%2Fsam-/);
+    await shot(page, `${label}-2-student`);
+    await page.reload();
+    await page.getByRole('heading', { name: /Hi Sam/ }).waitFor(); // session kept
+  });
+  await ctx.close();
+}
+
+const code = (await pool.query(`SELECT code FROM referral_codes`)).rows[0].code;
+for (const [label, viewport] of [['desktop', { width: 1280, height: 900 }], ['mobile', { width: 390, height: 844 }]]) {
+  const ctx = await browser.newContext({ viewport });
+  const page = await ctx.newPage();
+  page.on('pageerror', (e) => errors.push(`${label}: ${e.message}`));
+  await t(`${label}: invite page sets pd_ref and links to the application with referral UTMs`, async () => {
+    await page.goto(`${base}/r/${code}`);
+    await page.getByRole('heading', { name: /Sam R\. thinks you'd love/ }).waitFor();
+    const cookie = (await ctx.cookies()).find((c) => c.name === 'pd_ref');
+    assert.equal(cookie?.value, code);
+    const href = await page.getByRole('link', { name: 'Start your application' }).getAttribute('href');
+    assert.match(href, /utm_medium=referral/);
+    await shot(page, `${label}-3-invite`);
+  });
+  await ctx.close();
+}
+
+await t('unknown code: friendly page, no cookie', async () => {
+  const ctx = await browser.newContext();
+  const page = await ctx.newPage();
+  await page.goto(`${base}/r/nobody-zzzz`);
+  await page.getByRole('heading', { name: "This invite link isn't active" }).waitFor();
+  assert.equal((await ctx.cookies()).find((c) => c.name === 'pd_ref'), undefined);
+  await shot(page, 'desktop-4-inactive');
+  await ctx.close();
+});
+
+assert.deepEqual(errors, []);
+await browser.close(); server.close(); up.restore(); await pool.end();
+console.log(`referral pages: ${n} passed`);

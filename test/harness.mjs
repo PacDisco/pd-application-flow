@@ -265,8 +265,9 @@ export async function startServer(port = 8899) {
   const webhook = (await import('../netlify/functions/stripe-webhook.mjs')).default;
   const accept = (await import('../netlify/functions/accept.mjs')).default;
   const trackingConfig = (await import('../netlify/functions/tracking-config.mjs')).default;
+  const referralLinks = (await import('../netlify/functions/referral-links.mjs')).default;
   const root = new URL('../public/', import.meta.url).pathname;
-  const types = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.png': 'image/png', '.svg': 'image/svg+xml', '.ico': 'image/x-icon' };
+  const types = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.mjs': 'text/javascript', '.png': 'image/png', '.svg': 'image/svg+xml', '.ico': 'image/x-icon' };
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, `http://localhost:${port}`);
     const chunks = [];
@@ -279,6 +280,7 @@ export async function startServer(port = 8899) {
     else if (url.pathname.startsWith('/api/service/')) out = await service(r);
     else if (url.pathname.startsWith('/api/file/')) out = await file(r, { params: { id: url.pathname.split('/').pop() } });
     else if (url.pathname.startsWith('/api/accept/')) out = await accept(r);
+    else if (url.pathname.startsWith('/api/referral-link/')) out = await referralLinks(r, { ip: '127.0.0.1' });
     else if (url.pathname === '/api/stripe-webhook') out = await webhook(r);
     else if (url.pathname === '/tracking-config.js') out = await trackingConfig(r);
     if (out) {
@@ -286,7 +288,7 @@ export async function startServer(port = 8899) {
       res.end(Buffer.from(await out.arrayBuffer()));
       return;
     }
-    let p = join(root, url.pathname === '/' ? 'index.html' : url.pathname === '/quiz' ? 'quiz.html' : url.pathname === '/accept' ? 'accept.html' : url.pathname);
+    let p = join(root, url.pathname === '/' ? 'index.html' : url.pathname === '/quiz' ? 'quiz.html' : url.pathname === '/accept' ? 'accept.html' : url.pathname === '/referrals' ? 'referrals.html' : url.pathname.startsWith('/r/') ? 'invite.html' : url.pathname);
     if (!existsSync(p)) { res.writeHead(404); res.end('not found'); return; }
     res.writeHead(200, { 'Content-Type': types[extname(p)] || 'application/octet-stream' });
     res.end(readFileSync(p));

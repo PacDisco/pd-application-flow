@@ -23,6 +23,7 @@ import { logFamilyEmail } from "./email-log.mjs";
 import { refreshInterview } from "./interview-check.mjs";
 import { publishedTermsOrNull } from "./terms.mjs";
 import { emailTemplate } from "../../../public/terms-kit.mjs";
+import * as REF from "./referral-links.mjs";
 
 export const mirrorOn = () => flag("JOTFORM_MIRROR", true);
 export const hubspotSyncOn = () => flag("HUBSPOT_SYNC", true);
@@ -448,6 +449,18 @@ async function syncOnce(app, schema, log, { inline = false } = {}) {
       await setSync(app.id, { hsError: fail(err) });
       out.hubspot = err.message;
     }
+  }
+
+  // ── Came through a student's referral link ────────────────────────────────
+  // Recorded in `referrals`, linked to the referrer in HubSpot ("Referred by"),
+  // and admissions is told to apply the friend discount. Done once.
+  if (app.step1_at && app.attribution?.ref && !s.referral?.ok) {
+    try {
+      const r = await REF.syncForApplication(app, { hubspot: hsReady });
+      const linked = r.skipped || !hsReady || r.referred === "ok" || r.stage === "duplicate";
+      await setSync(app.id, { referral: linked ? ok(r) : fail(r.referred || "not linked yet") });
+      out.referral = linked ? "ok" : r.referred;
+    } catch (err) { log.error("[sync referral]", err.message); await setSync(app.id, { referral: fail(err) }); out.referral = err.message; }
   }
 
   // ── Completed application → new lead again ───────────────────────────────

@@ -126,7 +126,8 @@ function attributionPayload(attr) {
   let c = {};
   try { c = window.PDAttribution?.get?.() || {}; } catch { /* blocked */ }
   const page = /^https?:/.test(attr.landing || '') && window.parent !== window ? attr.landing : `${location.origin}${location.pathname}`;
-  return { ...attr, first: c.f || null, last: c.l || null, hutk: readCookie('hubspotutk'), ads: adCookies(), pageUri: page, pageName: document.title };
+  // ref: a student's referral code, set by their invite page (/r/<code>).
+  return { ...attr, first: c.f || null, last: c.l || null, hutk: readCookie('hubspotutk'), ads: adCookies(), pageUri: page, pageName: document.title, ref: readCookie('pd_ref') || undefined };
 }
 
 function adCookies() {

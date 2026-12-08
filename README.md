@@ -108,6 +108,17 @@ Archived or disabled Jotform forms don't count toward the form limit. But while 
 
 Jotform notification and autoresponder emails can fire on mirrored submissions. Check those after launch, and recreate any you rely on in HubSpot before switching the mirror off.
 
+## Referral links (`/referrals`, `/r/<code>`)
+
+Students and alumni get a personal link to share. Full description in pd-dashboard `REFERRALS.md` → *Referral links*.
+
+- `public/referrals.html`: the student's page. They enter their email and get a sign-in link if their HubSpot deal is at Deposit Paid or later in a PD program pipeline (or their pd-apply application has a deposit). Then they see their link, share buttons and their referrals.
+- `public/invite.html`: the friend's invite (`/r/<code>`). It sets the `pd_ref` cookie on `.pacificdiscovery.org` for 90 days. `app.js` and `quiz.js` send it as `attribution.ref`.
+- `_lib/referral-links.mjs` handles sign-in, records friends (`referrals`, `source = 'link'`), links them in HubSpot ("Referred by") and emails admissions about the friend discount. The hourly sweep in `apply-reminders.mjs` marks a reward **due** when the friend's tuition is **paid in full**. A referred application gets `enrolment.referral`, so `familyDiscounts`/`makeOffer` offer **no pay-in-full discount** (the two-instalment discount stays). Nothing pays the referrer or applies the friend discount automatically.
+- API: `netlify/functions/referral-links.mjs` (`/api/referral-link/*`).
+- Setup: run pd-dashboard's `MIGRATION-referral-links.sql`. No new environment variables: it uses `SMTP_USER`/`SMTP_PASS`, `HUBSPOT_TOKEN`, `APPLY_SITE_URL` and `APPLY_SERVICE_KEY`. Optional `REFERRAL_PIPELINES` (comma-separated pipeline names or ids) counts more pipelines as "on a trip".
+- Tests: `node test/referral-links.test.mjs`, `node test/referral.smoke.mjs` (needs TEST_PG_URL).
+
 ## Gap-year quiz (`/quiz`) and real lead sources
 
 `apply.pacificdiscovery.org/quiz` replaces Jotform form `252958612162864`: the same
