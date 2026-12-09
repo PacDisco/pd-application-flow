@@ -71,7 +71,7 @@ function askEmail(error = '') {
       <p class="err hidden" id="ferr" role="alert"></p>
       <button class="btn btn--primary" type="submit" id="go">Email me my link</button>
     </form>
-    <p class="small" style="margin-top:18px">Agents and instructors: use the email address Pacific Discovery has on file for you. Parents, counselors and partners: email <a href="mailto:admissions@pacificdiscovery.org">admissions@pacificdiscovery.org</a> and we'll take it from there.</p>`;
+    <p class="small" style="margin-top:18px">Parents, agents and instructors: use the email address Pacific Discovery has on file for you. Counselors and partners: email <a href="mailto:admissions@pacificdiscovery.org">admissions@pacificdiscovery.org</a> and we'll take it from there.</p>`;
   const f = $('#f');
   f.addEventListener('submit', async (e) => {
     e.preventDefault();

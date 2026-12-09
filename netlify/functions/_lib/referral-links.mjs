@@ -43,7 +43,7 @@ export const REFERRER_TYPE = "Student / alum (referral link)";
 /** HubSpot pd_referrer_type for each kind of referrer. */
 export const referrerType = (kind) => `${KIND_LABELS[cleanKind(kind)]} (referral link)`;
 /** What the reward is called, per kind (emails, dashboard). */
-export const REWARD_WORD = { student: "referral reward", agent: "commission", instructor: "referral bonus" };
+export const REWARD_WORD = { student: "referral reward", parent: "referral reward", agent: "commission", instructor: "referral bonus" };
 const HUBSPOT_PORTAL_ID = process.env.HUBSPOT_PORTAL_ID || "3855728";
 
 // ── settings ────────────────────────────────────────────────────────────────
@@ -111,8 +111,9 @@ export async function ensureCode({ email, first, last, contactId = null, basis =
 // A student whose deal is at Deposit Paid or later in a Pacific Discovery
 // program pipeline (not PD Applications, not lost/cancelled), or whose
 // pd-apply application has a deposit. Parents associated to a deal with the
-// Parent label (and no Student label) don't count. Anyone else can be added
-// by hand in the dashboard.
+// Parent label (and no Student label) don't qualify on their own; they get a
+// link when added in the dashboard (type Parent) or seeded in bulk by SQL.
+// Anyone else can be added by hand in the dashboard.
 
 export const STUDENT_STAGE = /deposit\s*(paid|received)|customer|closed\s*won|^won$|enrol+ed|alumni|on\s*program|travel+ing|returned|completed?$/i;
 export const NOT_STUDENT_STAGE = /lost|cancel|declin|withdr|refund/i;

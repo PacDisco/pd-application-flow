@@ -11,6 +11,8 @@
 //   agent       added by hand; commission is a % of tuition or a fixed amount,
 //               with an optional per-agent override (referral_codes.commission_*)
 //   instructor  added by hand; a fixed amount per student by default
+//   parent      parents of students and alumni; added by hand (or in bulk by SQL);
+//               a fixed reward like students, with wording written for a parent
 // A friend discount of 0 means the friend keeps the pay-in-full discount.
 
 export const DEFAULT_SETTINGS = {
@@ -32,12 +34,24 @@ export const DEFAULT_SETTINGS = {
 /** Which setting keys hold wording (for the editor). */
 export const TEXT_KEYS = ['rewardLabel', 'referrerIntro', 'shareMessage', 'inviteHeadline', 'inviteBody', 'smallPrint', 'inviteSmallPrint'];
 
-export const KINDS = ['student', 'agent', 'instructor'];
-export const KIND_LABELS = { student: 'Student / alum', agent: 'Agent', instructor: 'Instructor' };
+export const KINDS = ['student', 'parent', 'agent', 'instructor'];
+export const KIND_LABELS = { student: 'Student / alum', parent: 'Parent', agent: 'Agent', instructor: 'Instructor' };
 export const cleanKind = (v) => (KINDS.includes(String(v)) ? String(v) : 'student');
 
-/** Agents and instructors: amounts and wording (settings.kinds.agent / .instructor). */
+/** Parents, agents and instructors: amounts and wording (settings.kinds.parent / .agent / .instructor). */
 export const KIND_DEFAULTS = {
+  parent: {
+    commissionType: 'fixed',
+    commission: 500,
+    friendDiscount: 500,
+    rewardLabel: '{reward}',
+    referrerIntro: "Share your personal link with other families whose son or daughter is thinking about a gap year. When a student you refer enrolls and their tuition is paid in full, you get {reward} as a thank-you. They get {discount} off their tuition.",
+    shareMessage: "Our family had a wonderful experience with Pacific Discovery. If your son or daughter is thinking about a gap year, have a look. Apply through our link and you'll get {discount} off: {link}",
+    inviteHeadline: "{referrer} thinks your family would love Pacific Discovery",
+    inviteBody: "{referrer}'s family traveled with Pacific Discovery and sent you this personal invite. Small groups, expert instructors, and a semester or summer your student will talk about for years. Start an application through this page and you'll get {discount} off your program tuition.",
+    smallPrint: "The {discount} discount comes off tuition for a new student who applies through this link, in place of the pay-in-full discount. The {reward} thank-you is paid once that student's tuition has been paid in full. One referrer per new student.",
+    inviteSmallPrint: 'The {discount} discount comes off tuition for a new student who applies through this link, in place of the pay-in-full discount. One discount per student.',
+  },
   agent: {
     commissionType: 'percent',  // 'percent' of tuition | 'fixed' amount
     commission: 10,
