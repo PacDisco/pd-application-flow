@@ -366,6 +366,73 @@ await t('materials: per referrer type, texts filled with their link, downloads c
   assert.equal((await handler(new Request('https://apply.example.org/api/referral-link/qr?code=zzz-0000'), {})).status, 404);
 });
 
+await t('emails to referrers: preview, test, send by type, personalised, skip opted-out/off, once only', async () => {
+  const EM = await import('../netlify/functions/_lib/referral-emails.mjs');
+  await pool.query('TRUNCATE referral_emails CASCADE');
+  await pool.query(`UPDATE referral_codes SET email_opt_out = false, active = true`);
+  await pool.query(`UPDATE referral_codes SET org_name = 'Stap Verder' WHERE code = 'stephanie-wxyz'`);
+  assert.match(EM.validate({ subject: 'Hi', body: 'x {nope}' }), /Unknown placeholder: \{nope\}/);
+  assert.equal(EM.textToHtml('Hi\n\nSee https://x.org/a.\nThanks').includes('<a href="https://x.org/a"'), true);
+  const svc = { headers: { 'x-apply-key': 'svc-key' } };
+  const draft = { subject: 'New materials for you, {first_name}', body: 'Hi {first_name}{org},\n\nYour link: {link}\nYour page: {page}\nYou earn {reward}.', kinds: ['agent'] };
+  // Preview: agents only.
+  const pv = (await call(handler, 'referral-link', 'email-preview', draft, svc)).body;
+  const agents = (await pool.query(`SELECT count(*)::int n FROM referral_codes WHERE referrer_kind = 'agent' AND active`)).rows[0].n;
+  assert.equal(pv.count, agents); assert.ok(agents >= 2);
+  assert.match(pv.sample.subject, /^New materials for you, /);
+  assert.match(pv.sample.text, /\/r\/[a-z0-9-]+/);
+  assert.match(pv.sample.html, /Unsubscribe/);
+  // Test copy goes to the staff member only.
+  const before = mails.length;
+  const tst = await call(handler, 'referral-link', 'email-test', { ...draft, to: 'megan@pacificdiscovery.org' }, svc);
+  assert.equal(tst.status, 200);
+  assert.equal(mails.length, before + 1); assert.match(mails.at(-1).subject, /^\[TEST\] /); assert.equal(mails.at(-1).to, 'megan@pacificdiscovery.org');
+  // One agent unsubscribes, one link is turned off after the list is made.
+  const [a1, a2] = (await pool.query(`SELECT code FROM referral_codes WHERE referrer_kind = 'agent' ORDER BY created_at`)).rows.map((r) => r.code);
+  const unsubRes = await handler(new Request(EM.unsubUrl(a1)), {});
+  assert.equal(unsubRes.status, 200); assert.match(await unsubRes.text(), /unsubscribed/);
+  assert.equal((await handler(new Request(`https://apply.example.org/api/referral-link/unsubscribe?c=${a2}&t=wrong`), {})).status, 400);
+  const pv2 = (await call(handler, 'referral-link', 'email-preview', draft, svc)).body;
+  assert.equal(pv2.count, agents - 1, 'unsubscribed people are left out');
+  // Send (inline in tests).
+  const sendStart = mails.length;
+  const sent = await call(handler, 'referral-link', 'email-send', { ...draft, by: 'Megan' }, svc);
+  assert.equal(sent.status, 200, JSON.stringify(sent.body));
+  assert.equal(sent.body.mode, 'inline');
+  const out = mails.slice(sendStart);
+  assert.equal(out.length, agents - 1);
+  assert.ok(!out.some((m) => m.to === (pv.sample.to === 'x' ? '' : undefined)));
+  assert.ok(!out.some((m) => /heleen@agency\.nl/.test(m.to) && a1 === 'heleen-abcd'), 'unsubscribed agent not emailed');
+  for (const m of out) {
+    const row = (await pool.query(`SELECT code, first_name, org_name FROM referral_codes WHERE lower(email) = lower($1)`, [m.to])).rows[0];
+    assert.equal(m.subject, `New materials for you, ${row.first_name}`);
+    assert.ok(m.text.startsWith(`Hi ${row.first_name}${row.org_name ? ` from ${row.org_name}` : ''},`), m.text.slice(0, 60));
+    assert.match(m.text, new RegExp(`Your link: https://apply\\.example\\.org/r/${row.code}`));
+    assert.match(m.text, /Your page: https:\/\/apply\.example\.org\/referrals\?login=[\w-]+/);
+    assert.match(m.text, /You earn a commission of/);
+    assert.match(m.headers['List-Unsubscribe'], new RegExp(`unsubscribe\\?c=${row.code}&t=`));
+  }
+  const e = (await pool.query(`SELECT * FROM referral_emails WHERE id = $1`, [sent.body.email.id])).rows[0];
+  assert.equal(e.status, 'sent'); assert.equal(e.sent, agents - 1); assert.equal(e.total, agents - 1); assert.equal(e.created_by, 'Megan');
+  // Running again sends nothing more.
+  const again = await EM.run(e.id, { gapMs: 0 });
+  assert.equal(again.thisRun.sent, 0);
+  // A link turned off between saving and sending is skipped.
+  await pool.query(`UPDATE referral_codes SET email_opt_out = false`);
+  const e2 = await EM.create({ subject: 'Hi {first_name}', body: 'Hello', kinds: ['agent'] });
+  await pool.query(`UPDATE referral_codes SET active = false WHERE code = $1`, [a2]);
+  const r2 = await EM.run(e2.id, { gapMs: 0 });
+  assert.equal(r2.skipped, 1);
+  assert.equal((await pool.query(`SELECT error FROM referral_email_recipients WHERE email_id = $1 AND code = $2`, [e2.id, a2])).rows[0].error, 'link turned off');
+  await pool.query(`UPDATE referral_codes SET active = true WHERE code = $1`, [a2]);
+  // Cancel.
+  const e3 = await EM.create({ subject: 'x', body: 'y', kinds: [] });
+  assert.equal((await EM.cancel(e3.id)).ok, true);
+  assert.equal((await EM.run(e3.id, { gapMs: 0 })).cancelled, true);
+  // Needs the service key.
+  assert.equal((await call(handler, 'referral-link', 'email-send', draft)).status, 403);
+});
+
 await t('service routes need the key; send-link emails a 7-day sign-in', async () => {
   assert.equal((await call(handler, 'referral-link', 'send-link', { code })).status, 403);
   const r = await call(handler, 'referral-link', 'send-link', { code }, { headers: { 'x-apply-key': 'svc-key' } });

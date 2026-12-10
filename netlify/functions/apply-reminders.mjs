@@ -13,6 +13,7 @@ import { runReminders } from "./_lib/reminders.mjs";
 import { runStartReminders } from "./_lib/start-reminders.mjs";
 import { closeWithdrawnDeals } from "./_lib/deal-close.mjs";
 import { runSweep as referralSweep } from "./_lib/referral-links.mjs";
+import { resumeStalled as resumeReferralEmails } from "./_lib/referral-emails.mjs";
 
 export const config = { schedule: "@hourly" };
 
@@ -30,4 +31,5 @@ export default async () => {
   }
   await run("close-withdrawn", () => closeWithdrawnDeals());
   await run("referral-sweep", () => referralSweep());
+  await run("referral-emails", () => resumeReferralEmails());
 };

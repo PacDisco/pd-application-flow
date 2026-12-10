@@ -241,7 +241,7 @@ export async function requestLogin({ email, ip }) {
   return { ok: true, sent: true, code: row.code };
 }
 
-async function loginToken(row, { ip = null, minutes = LOGIN_TTL_MIN } = {}) {
+export async function loginToken(row, { ip = null, minutes = LOGIN_TTL_MIN } = {}) {
   const token = newToken();
   await db().query(
     `INSERT INTO referral_logins (token_hash, kind, email, code, expires_at, ip) VALUES ($1, 'login', $2, $3, now() + ($4 || ' minutes')::interval, $5)`,
@@ -651,7 +651,7 @@ export function notifyList(st) {
   return own.length ? own : alertRecipients();
 }
 
-function shell(inner) {
+export function shell(inner) {
   return `<div style="font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:1.55;color:#2f2f2f;max-width:560px;margin:0 auto">
   ${EMAIL_LOGO_URL ? `<p><img src="${esc(EMAIL_LOGO_URL)}" alt="Pacific Discovery" width="150" style="display:block;height:auto"></p>` : ""}${inner}
   <p style="font-size:12px;color:#6b7378;margin-top:28px">Pacific Discovery · Questions? Reply to this email or write to ${ADMISSIONS}.</p></div>`;

@@ -11,9 +11,16 @@
 //   POST /api/referral-link/send-link { code }       email the person their link (+ a 7-day sign-in)
 //   POST /api/referral-link/sweep     { ids? }       run the reward sweep now
 //   POST /api/referral-link/check     { email }      would this email qualify? → { ok, basis, reason }
+//   POST /api/referral-link/email-preview { subject, body, kinds }    count + a rendered sample
+//   POST /api/referral-link/email-test    { subject, body, kinds, to } a [TEST] copy
+//   POST /api/referral-link/email-send    { subject, body, kinds, by } save + send in the background
+//   POST /api/referral-link/email-run     { id }                       send more now (inline, 20 s)
+//   POST /api/referral-link/email-cancel  { id }
+// Public: GET|POST /api/referral-link/unsubscribe?c=&t=   from the footer of every referrer email
 
 import { json, readJson, errorResponse, serviceOk } from "./_lib/http.mjs";
 import * as RL from "./_lib/referral-links.mjs";
+import * as EM from "./_lib/referral-emails.mjs";
 
 export const config = { path: "/api/referral-link/*" };
 
@@ -26,6 +33,12 @@ export default async (req, context) => {
     if (req.method === "GET" && route === "invite") {
       const inv = await RL.invite(url.searchParams.get("code"), { count: url.searchParams.get("preview") !== "1" });
       return inv ? json({ invite: inv }) : json({ error: "This invite link isn't active." }, 404);
+    }
+    // One-click unsubscribe from referral emails (GET from the email, POST from mail apps).
+    if (route === "unsubscribe") {
+      const done = await EM.unsubscribe(url.searchParams.get("c"), url.searchParams.get("t"));
+      if (req.method === "POST") return json({ ok: done });
+      return new Response(unsubPage(done), { status: done ? 200 : 400, headers: { "Content-Type": "text/html; charset=utf-8" } });
     }
     // Materials: count the download, then send them to the file or link.
     if (req.method === "GET" && route === "material") {
@@ -57,9 +70,19 @@ export default async (req, context) => {
     if (!serviceOk(req)) return json({ error: "Forbidden" }, 403);
     if (route === "send-link") return json(await RL.sendLinkTo(body.code));
     if (route === "sweep") return json({ result: await RL.runSweep({ ids: Array.isArray(body.ids) ? body.ids : null }) });
+    if (route === "email-preview") return json(await EM.preview(body));
+    if (route === "email-test") return json(await EM.sendTest(body));
+    if (route === "email-send") { const e = await EM.create(body); return json({ ok: true, email: e, ...(await EM.start(e.id)) }); }
+    if (route === "email-run") return json(await EM.run(body.id, { budgetMs: 20_000 }));
+    if (route === "email-cancel") return json(await EM.cancel(body.id));
     if (route === "check") { const r = await RL.eligibility(body.email); return json({ ok: r.ok, basis: r.basis || null, reason: r.reason || null, contactId: r.contactId || null }); }
     return json({ error: "Not found" }, 404);
   } catch (err) {
     return errorResponse(err, `referral-link:${route}`);
   }
 };
+
+const unsubPage = (done) => `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex">
+<title>Pacific Discovery</title><link rel="stylesheet" href="/referral-page.css"></head><body><header class="top"><div class="top__in"><img src="/pacific-discovery-logo.png" alt="Pacific Discovery" width="142" height="34"></div></header>
+<main class="wrap"><section class="card"><h1 class="serif">${done ? "You're unsubscribed" : "That link didn't work"}</h1>
+<p class="lede">${done ? "You won't get referral program emails from us any more. Your referral link still works." : "Please email admissions@pacificdiscovery.org and we'll take you off the list."}</p></section></main></body></html>`;
