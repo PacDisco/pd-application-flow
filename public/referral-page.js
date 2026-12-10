@@ -4,6 +4,7 @@
 // API: netlify/functions/referral-links.mjs
 
 const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const view = () => $('#view');
 const SESSION_KEY = 'pd-referral-session';
@@ -95,6 +96,37 @@ function askEmail(error = '') {
   $('#email').focus();
 }
 
+const sizeText = (n) => (!n ? '' : n > 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
+const fileKind = (m) => {
+  if (m.mode === 'link') return 'Link';
+  const ext = (m.fileName.split('.').pop() || '').toUpperCase();
+  return ext && ext.length <= 4 ? ext : 'File';
+};
+
+/** Materials for this referrer's type, plus their QR code. */
+function materialsHtml(p) {
+  const files = (p.materials || []).filter((m) => m.mode !== 'text');
+  const texts = (p.materials || []).filter((m) => m.mode === 'text');
+  return `
+    <h2 class="serif">Materials</h2>
+    <p class="muted" style="margin:0 0 12px">Brochures, graphics and ready-to-send messages. Anything with a link already has yours in it.</p>
+    <div class="mat-list">
+      <div class="mat mat--qr">
+        <img src="${esc(p.qr.png)}" alt="QR code for your referral link" width="96" height="96" loading="lazy">
+        <div class="mat-body"><b>Your QR code</b><span class="small">Scans straight to your link. Use it on flyers, slides and booth signs.</span></div>
+        <div class="mat-acts"><a class="btn btn--sm" href="${esc(p.qr.png)}&download=1">PNG</a><a class="btn btn--sm" href="${esc(p.qr.svg)}&download=1">SVG</a></div>
+      </div>
+      ${files.map((m) => `<div class="mat">
+        <span class="mat-type">${esc(fileKind(m))}</span>
+        <div class="mat-body"><b>${esc(m.title)}</b>${m.description ? `<span class="small">${esc(m.description)}</span>` : ''}${m.size ? `<span class="small">${esc(sizeText(m.size))}</span>` : ''}</div>
+        <div class="mat-acts"><a class="btn btn--sm btn--primary" href="${esc(m.href)}" target="_blank" rel="noopener">${m.mode === 'link' ? 'Open' : 'Download'}</a></div>
+      </div>`).join('')}
+    </div>
+    ${texts.map((m) => `<div class="field" style="margin-top:14px"><label for="mt-${esc(m.id)}">${esc(m.title)}${m.description ? ` <span class="small">${esc(m.description)}</span>` : ''}</label>
+      <textarea class="inp" id="mt-${esc(m.id)}" readonly>${esc(m.text)}</textarea>
+      <div><button class="btn btn--sm" type="button" data-copy-text="${esc(m.id)}">Copy</button></div></div>`).join('')}`;
+}
+
 function showProfile(p) {
   const share = (msg) => ({
     whatsapp: `https://wa.me/?text=${encodeURIComponent(msg)}`,
@@ -116,6 +148,7 @@ function showProfile(p) {
       <a class="btn btn--sm" id="mail">Email</a>
       <button class="btn btn--sm" type="button" id="copy-msg">Copy message</button>
     </div>
+    ${materialsHtml(p)}
     <h2 class="serif">Your referrals</h2>
     <div class="stats">
       <div class="stat"><b>${Number(p.clicks) || 0}</b><span>visits to your link</span></div>
@@ -134,6 +167,7 @@ function showProfile(p) {
   $('#copy-msg').onclick = () => copy(msg.value, 'Message copied');
   $('#native').onclick = async () => { try { await navigator.share({ title: 'Pacific Discovery', text: msg.value }); } catch { /* cancelled */ } };
   $('#out').onclick = () => { store.del(SESSION_KEY); askEmail(); };
+  $$('[data-copy-text]').forEach((b) => { b.onclick = () => copy($(`#mt-${b.dataset.copyText}`).value, 'Copied'); });
 }
 
 // ── /r/<code> ────────────────────────────────────────────────────────────────

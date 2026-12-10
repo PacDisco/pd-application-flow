@@ -73,3 +73,14 @@ table.refs{width:100%;border-collapse:collapse;font-size:15px;margin-top:6px}
 .toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#263238;color:#fff;padding:10px 16px;border-radius:10px;z-index:100;font-size:14px;box-shadow:0 8px 24px rgba(0,0,0,.25)}
 .foot{text-align:center;font-size:13px;color:var(--muted);padding:0 16px 30px}
 @media (max-width:520px){.btns .btn{flex:1 1 100%}}
+
+/* materials on the referrer's page */
+.mat-list{display:flex;flex-direction:column;gap:8px}
+.mat{display:flex;align-items:center;gap:14px;border:1px solid var(--line);border-radius:12px;padding:10px 12px;background:#fafbfb}
+.mat--qr{background:var(--soft);border-color:#cfe5ea}
+.mat--qr img{border-radius:8px;background:#fff;flex:none}
+.mat-type{flex:none;width:52px;height:52px;border-radius:10px;background:#fff;border:1px solid var(--line);display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;color:var(--teal-dk)}
+.mat-body{flex:1;display:flex;flex-direction:column;min-width:0}
+.mat-body b{color:var(--ink)}
+.mat-acts{display:flex;gap:6px;flex:none}
+@media (max-width:520px){.mat{flex-wrap:wrap}.mat-acts{width:100%}.mat-acts .btn{flex:1}}

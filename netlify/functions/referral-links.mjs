@@ -5,6 +5,8 @@
 //   POST /api/referral-link/login   { token }        one-time link → { session, profile }
 //   GET  /api/referral-link/me      Authorization: Bearer <session> → { profile }
 //   GET  /api/referral-link/invite?code=             the friend's invite page → { invite } (counts a view)
+//   GET  /api/referral-link/material?id=             counts a download, redirects to the file/link
+//   GET  /api/referral-link/qr?code=&format=png|svg  QR code of a referrer's link (&download=1 to save)
 // Service (x-apply-key, the dashboard):
 //   POST /api/referral-link/send-link { code }       email the person their link (+ a 7-day sign-in)
 //   POST /api/referral-link/sweep     { ids? }       run the reward sweep now
@@ -24,6 +26,18 @@ export default async (req, context) => {
     if (req.method === "GET" && route === "invite") {
       const inv = await RL.invite(url.searchParams.get("code"), { count: url.searchParams.get("preview") !== "1" });
       return inv ? json({ invite: inv }) : json({ error: "This invite link isn't active." }, 404);
+    }
+    // Materials: count the download, then send them to the file or link.
+    if (req.method === "GET" && route === "material") {
+      const to = await RL.materialUrl(url.searchParams.get("id"));
+      return to ? Response.redirect(to, 302) : json({ error: "This file isn't available any more." }, 404);
+    }
+    // QR code of a referrer's link, for flyers and booth signs.
+    if (req.method === "GET" && route === "qr") {
+      const q = await RL.qrFor(url.searchParams.get("code"), url.searchParams.get("format") === "svg" ? "svg" : "png");
+      if (!q) return json({ error: "This link isn't active." }, 404);
+      return new Response(q.body, { headers: { "Content-Type": q.type, "Cache-Control": "public, max-age=86400",
+        "Content-Disposition": `${url.searchParams.get("download") ? "attachment" : "inline"}; filename="${q.name}"` } });
     }
     if (req.method === "GET" && route === "me") {
       const row = await RL.bySession(bearer(req));

@@ -326,6 +326,46 @@ await t('instructor: fixed bonus, own wording, discount from instructor settings
   assert.ok(mails.slice(before).find((m) => /^Referral bonus due: Tama Ngata \(\$250\)/.test(m.subject)));
 });
 
+await t('materials: per referrer type, texts filled with their link, downloads counted, QR code', async () => {
+  await pool.query('TRUNCATE referral_materials');
+  await pool.query(`INSERT INTO referral_materials (title, mode, url, file_name, file_size, kinds, sort) VALUES
+    ('Program brochure', 'file', 'https://cdn.example/brochure.pdf', 'brochure.pdf', 2400000, '{}', 1),
+    ('Agent pack', 'file', 'https://cdn.example/agent.pdf', 'agent.pdf', 900000, '{agent}', 2),
+    ('Canva templates', 'link', 'https://canva.example/t', NULL, NULL, '{student,agent}', 3),
+    ('Old flyer', 'file', 'https://cdn.example/old.pdf', 'old.pdf', 1, '{}', 4)`);
+  await pool.query(`UPDATE referral_materials SET active = false WHERE title = 'Old flyer'`);
+  await pool.query(`INSERT INTO referral_materials (title, mode, body, kinds, sort) VALUES ('Email to families', 'text', 'Hi! Have a look at Pacific Discovery: {link} ({referrer}{org})', '{agent}', 5)`);
+  const agentRow = await RL.codeRow('heleen-abcd');
+  const ap = await RL.profile(agentRow);
+  assert.deepEqual(ap.materials.map((m) => m.title), ['Program brochure', 'Agent pack', 'Canva templates', 'Email to families']);
+  const txt = ap.materials.find((m) => m.mode === 'text');
+  assert.equal(txt.text, 'Hi! Have a look at Pacific Discovery: https://apply.example.org/r/heleen-abcd (Heleen from Weg-Wijs)');
+  assert.equal(txt.href, undefined);
+  const brochure = ap.materials[0];
+  assert.match(brochure.href, /\/api\/referral-link\/material\?id=/); assert.equal(brochure.size, 2400000);
+  assert.match(ap.qr.png, /qr\?code=heleen-abcd&format=png/);
+  const kai = await RL.codeByEmail('kai@example.com'); // student
+  assert.deepEqual((await RL.profile(kai)).materials.map((m) => m.title), ['Program brochure', 'Canva templates']);
+  const tama = await RL.codeRow('tama-qrst'); // instructor
+  assert.deepEqual((await RL.profile(tama)).materials.map((m) => m.title), ['Program brochure']);
+  // Download: counted, then redirected to the file.
+  const id = brochure.id;
+  const res = await handler(new Request(`https://apply.example.org/api/referral-link/material?id=${id}`), { ip: '1.1.1.1' });
+  assert.equal(res.status, 302); assert.equal(res.headers.get('location'), 'https://cdn.example/brochure.pdf');
+  assert.equal((await pool.query(`SELECT downloads FROM referral_materials WHERE id = $1`, [id])).rows[0].downloads, 1);
+  const off = (await pool.query(`SELECT id FROM referral_materials WHERE title = 'Old flyer'`)).rows[0].id;
+  assert.equal((await handler(new Request(`https://apply.example.org/api/referral-link/material?id=${off}`), {})).status, 404);
+  assert.equal((await handler(new Request(`https://apply.example.org/api/referral-link/material?id=nope`), {})).status, 404);
+  // QR code.
+  const png = await handler(new Request('https://apply.example.org/api/referral-link/qr?code=heleen-abcd&format=png&download=1'), {});
+  assert.equal(png.status, 200); assert.equal(png.headers.get('content-type'), 'image/png');
+  assert.match(png.headers.get('content-disposition'), /attachment; filename="pacific-discovery-heleen-abcd\.png"/);
+  const buf = Buffer.from(await png.arrayBuffer()); assert.equal(buf.subarray(1, 4).toString(), 'PNG');
+  const svg = await handler(new Request('https://apply.example.org/api/referral-link/qr?code=heleen-abcd&format=svg'), {});
+  assert.match(await svg.text(), /^<svg/);
+  assert.equal((await handler(new Request('https://apply.example.org/api/referral-link/qr?code=zzz-0000'), {})).status, 404);
+});
+
 await t('service routes need the key; send-link emails a 7-day sign-in', async () => {
   assert.equal((await call(handler, 'referral-link', 'send-link', { code })).status, 403);
   const r = await call(handler, 'referral-link', 'send-link', { code }, { headers: { 'x-apply-key': 'svc-key' } });

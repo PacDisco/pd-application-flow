@@ -289,8 +289,10 @@ export async function profile(row) {
   const refs = await db().query(
     `SELECT referred_first_name, referred_last_name, stage, reward_status, reward_amount, created_at FROM referrals
       WHERE source = 'link' AND ref_code = $1 AND stage IS DISTINCT FROM 'self' ORDER BY created_at DESC LIMIT 100`, [row.code]);
+  const materials = await materialsFor(conf.kind, vars);
   return {
-    code: row.code, link, firstName: row.first_name || "", active: row.active, kind: conf.kind,
+    code: row.code, link, firstName: row.first_name || "", active: row.active, kind: conf.kind, materials,
+    qr: { png: `${siteUrl()}/api/referral-link/qr?code=${row.code}&format=png`, svg: `${siteUrl()}/api/referral-link/qr?code=${row.code}&format=svg` },
     intro: fill(conf.referrerIntro, vars), shareMessage: fill(conf.shareMessage, vars), smallPrint: fill(conf.smallPrint, vars),
     reward: vars.reward, discount: vars.discount, clicks: row.clicks || 0,
     referrals: refs.map((r) => ({
@@ -300,6 +302,45 @@ export async function profile(row) {
       at: r.created_at,
     })),
   };
+}
+
+// ── materials (dashboard → Referral links → Materials) ──────────────────────
+
+/** Active materials for one referrer type. Texts come back filled in with their link. */
+export async function materialsFor(kind, vars = {}) {
+  let rows;
+  try {
+    rows = await db().query(
+      `SELECT id, title, description, mode, url, file_name, file_size, mime, body FROM referral_materials
+        WHERE active AND (cardinality(kinds) = 0 OR $1 = ANY(kinds)) ORDER BY sort, created_at`, [kind]);
+  } catch (err) {
+    if (/referral_materials/.test(err.message)) return []; // table not created yet
+    throw err;
+  }
+  return rows.map((m) => ({
+    id: m.id, title: m.title, description: m.description || "", mode: m.mode,
+    // Files and links go through the counter (GET /api/referral-link/material?id=).
+    ...(m.mode === "text" ? { text: fill(m.body, vars) } : { href: `${siteUrl()}/api/referral-link/material?id=${m.id}`, fileName: m.file_name || "", size: m.file_size || null, mime: m.mime || "" }),
+  }));
+}
+
+/** Count a download and return where it lives. null when it's off or unknown. */
+export async function materialUrl(id) {
+  if (!/^[0-9a-f-]{36}$/i.test(String(id || ""))) return null;
+  const rows = await db().query(
+    `UPDATE referral_materials SET downloads = downloads + 1 WHERE id = $1 AND active AND mode <> 'text' RETURNING url`, [id]);
+  return rows[0]?.url || null;
+}
+
+/** QR code of a referrer's link (PNG or SVG). null when the code is unknown or off. */
+export async function qrFor(code, format = "png") {
+  const row = await codeRow(code);
+  if (!row?.active) return null;
+  const QR = (await import("qrcode")).default;
+  const opts = { errorCorrectionLevel: "M", margin: 2, color: { dark: "#1f2a30", light: "#ffffff" } };
+  return format === "svg"
+    ? { type: "image/svg+xml", body: await QR.toString(linkFor(row.code), { ...opts, type: "svg" }), name: `pacific-discovery-${row.code}.svg` }
+    : { type: "image/png", body: await QR.toBuffer(linkFor(row.code), { ...opts, width: 1200 }), name: `pacific-discovery-${row.code}.png` };
 }
 
 /** The friend's invite page. Counts a view. null when the code is unknown or off. */

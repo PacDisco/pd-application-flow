@@ -12,6 +12,12 @@ delete process.env.URL; delete process.env.APPLY_SERVICE_KEY;
 const schema = JSON.parse(readFileSync(new URL('../scripts/seed-schema.json', import.meta.url)));
 const { pool } = await setupDb(schema);
 await pool.query('TRUNCATE referral_logins, referral_codes, referrals CASCADE');
+await pool.query('TRUNCATE referral_materials');
+await pool.query(`INSERT INTO referral_materials (title, description, mode, url, file_name, file_size, kinds, sort) VALUES
+  ('2027 program brochure', 'All programs, print-ready', 'file', 'https://example.org/brochure.pdf', 'brochure.pdf', 2400000, '{}', 1),
+  ('Instagram story graphics', 'Canva templates you can edit', 'link', 'https://www.canva.com/design/abc', NULL, NULL, '{student}', 2),
+  ('Agent pack', NULL, 'file', 'https://example.org/agent.pdf', 'agent.pdf', 900000, '{agent}', 3)`);
+await pool.query(`INSERT INTO referral_materials (title, mode, body, kinds, sort) VALUES ('Text to a friend', 'text', 'Thinking about a gap year? I went with Pacific Discovery. Have a look: {link}', '{student}', 4)`);
 const up = fakeUpstreams();
 up.crm.contacts.set('900', { id: '900', properties: { email: 'sam.alum@example.com', firstname: 'Sam', lastname: 'Rivera' } });
 up.crm.deals.set('950', { id: '950', properties: { pipeline: '74958084', dealstage: 'f9d', pd_program: 'South America Semester' } });
@@ -46,6 +52,12 @@ for (const [label, viewport] of [['desktop', { width: 1280, height: 900 }], ['mo
     assert.match(link, /\/r\/sam-[a-z2-9]{4}$/);
     assert.equal(new URL(page.url()).search, '', 'token removed from the address bar');
     assert.match(await page.locator('#wa').getAttribute('href'), /^https:\/\/wa\.me\/\?text=.*%2Fr%2Fsam-/);
+    // Materials for students (not the agent pack), the QR code, and a filled-in text.
+    const titles = await page.locator('.mat-body b').allTextContents();
+    assert.deepEqual(titles, ['Your QR code', '2027 program brochure', 'Instagram story graphics']);
+    assert.match(await page.locator('textarea[readonly]').inputValue(), /Have a look: http:\/\/localhost:8897\/r\/sam-/);
+    const qrOk = await page.locator('.mat--qr img').evaluate((img) => img.complete && img.naturalWidth > 0);
+    assert.ok(qrOk, 'QR image loads');
     await shot(page, `${label}-2-student`);
     await page.reload();
     await page.getByRole('heading', { name: /Hi Sam/ }).waitFor(); // session kept
