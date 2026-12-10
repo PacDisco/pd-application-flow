@@ -6,7 +6,8 @@
 //   GET  /api/referral-link/me      Authorization: Bearer <session> → { profile }
 //   GET  /api/referral-link/invite?code=             the friend's invite page → { invite } (counts a view)
 //   GET  /api/referral-link/material?id=             counts a download, redirects to the file/link
-//   GET  /api/referral-link/qr?code=&format=png|svg  QR code of a referrer's link (&download=1 to save)
+//   GET  /api/referral-link/qr?code=&format=png|svg  QR code of a referrer's link (&download=1 to save; logged)
+//   POST /api/referral-link/track   { type: 'share', channel }  Bearer <session>  a share, for Activity
 // Service (x-apply-key, the dashboard):
 //   POST /api/referral-link/send-link { code }       email the person their link (+ a 7-day sign-in)
 //   POST /api/referral-link/sweep     { ids? }       run the reward sweep now
@@ -31,7 +32,7 @@ export default async (req, context) => {
   const route = url.pathname.replace(/^\/api\/referral-link\/?/, "").replace(/\/+$/, "");
   try {
     if (req.method === "GET" && route === "invite") {
-      const inv = await RL.invite(url.searchParams.get("code"), { count: url.searchParams.get("preview") !== "1" });
+      const inv = await RL.invite(url.searchParams.get("code"), { count: url.searchParams.get("preview") !== "1", from: url.searchParams.get("from") || "" });
       return inv ? json({ invite: inv }) : json({ error: "This invite link isn't active." }, 404);
     }
     // One-click unsubscribe from referral emails (GET from the email, POST from mail apps).
@@ -42,13 +43,14 @@ export default async (req, context) => {
     }
     // Materials: count the download, then send them to the file or link.
     if (req.method === "GET" && route === "material") {
-      const to = await RL.materialUrl(url.searchParams.get("id"));
+      const to = await RL.materialUrl(url.searchParams.get("id"), url.searchParams.get("c"));
       return to ? Response.redirect(to, 302) : json({ error: "This file isn't available any more." }, 404);
     }
     // QR code of a referrer's link, for flyers and booth signs.
     if (req.method === "GET" && route === "qr") {
       const q = await RL.qrFor(url.searchParams.get("code"), url.searchParams.get("format") === "svg" ? "svg" : "png");
       if (!q) return json({ error: "This link isn't active." }, 404);
+      if (url.searchParams.get("download")) await RL.logEvent(RL.cleanCode(url.searchParams.get("code")), "qr", { format: url.searchParams.get("format") === "svg" ? "svg" : "png" });
       return new Response(q.body, { headers: { "Content-Type": q.type, "Cache-Control": "public, max-age=86400",
         "Content-Disposition": `${url.searchParams.get("download") ? "attachment" : "inline"}; filename="${q.name}"` } });
     }
@@ -67,6 +69,12 @@ export default async (req, context) => {
       return json({ ok: true });
     }
     if (route === "login") return json(await RL.exchangeLogin(body.token));
+    // The referrer's page reports shares (copy link, WhatsApp, text, email, …) for Activity.
+    if (route === "track") {
+      const row = await RL.bySession(bearer(req));
+      if (!row) return json({ error: "Please sign in again." }, 401);
+      return json(await RL.trackShare(row, body));
+    }
     if (!serviceOk(req)) return json({ error: "Forbidden" }, 403);
     if (route === "send-link") return json(await RL.sendLinkTo(body.code));
     if (route === "sweep") return json({ result: await RL.runSweep({ ids: Array.isArray(body.ids) ? body.ids : null }) });

@@ -71,6 +71,28 @@ export function withRef(attribution, raw) {
   return ref ? { ...(attribution || {}), ref } : attribution;
 }
 
+// ── activity log (dashboard → Referral links → Activity) ────────────────────
+export const EVENT_TYPES = ["joined", "signin", "visit", "share", "download", "qr", "referred", "stage", "reward_due", "reward_paid", "email", "unsubscribe"];
+export const SHARE_CHANNELS = ["copy_link", "copy_message", "whatsapp", "sms", "email", "native", "copy_text"];
+
+/** Record one thing a referrer did (or that happened to their referrals). Never throws. */
+export async function logEvent(code, type, detail = {}) {
+  if (!code || !EVENT_TYPES.includes(type)) return;
+  try { await db().query(`INSERT INTO referral_events (code, type, detail) VALUES ($1, $2, $3)`, [code, type, JSON.stringify(detail || {})]); }
+  catch (err) { if (!/referral_events/.test(err.message)) console.warn("[referral event]", type, err.message); }
+}
+
+/** Where a visit came from, from the visitor's document.referrer. Pure (tested). */
+export function visitSource(ref) {
+  let host = "";
+  try { host = new URL(String(ref || "")).hostname.replace(/^www\./, "").toLowerCase(); } catch { return "direct"; }
+  if (!host) return "direct";
+  const known = [[/whatsapp/, "WhatsApp"], [/instagram/, "Instagram"], [/facebook|^fb\.|messenger/, "Facebook"], [/^t\.co$|twitter|^x\.com$/, "X"],
+    [/linkedin|lnkd/, "LinkedIn"], [/tiktok/, "TikTok"], [/snapchat/, "Snapchat"], [/mail\.google|outlook|mail\.yahoo|^mail\./, "Email"], [/google\./, "Google"], [/pacificdiscovery\.org$/, "pacificdiscovery.org"]];
+  for (const [re, name] of known) if (re.test(host)) return name;
+  return host.slice(0, 60);
+}
+
 export const linkFor = (code) => `${siteUrl()}/r/${code}`;
 
 export async function codeByEmail(email) {
@@ -100,7 +122,7 @@ export async function ensureCode({ email, first, last, contactId = null, basis =
       `INSERT INTO referral_codes (code, email, first_name, last_name, hubspot_contact_id, basis, created_by)
        VALUES ($1, lower($2), $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING RETURNING *`,
       [code, email, first || null, last || null, contactId, basis, createdBy]);
-    if (rows[0]) return rows[0];
+    if (rows[0]) { await logEvent(rows[0].code, "joined", { by: createdBy }); return rows[0]; }
     const again = await codeByEmail(email); // another request created it
     if (again) return again;
   }
@@ -263,6 +285,7 @@ export async function exchangeLogin(token) {
     `INSERT INTO referral_logins (token_hash, kind, email, code, expires_at) VALUES ($1, 'session', $2, $3, now() + ($4 || ' days')::interval)`,
     [hashToken(session), row.email, row.code, String(SESSION_TTL_DAYS)]);
   await db().query(`UPDATE referral_codes SET last_login_at = now() WHERE code = $1`, [row.code]);
+  await logEvent(row.code, "signin");
   return { session, profile: await profile(row) };
 }
 
@@ -289,7 +312,7 @@ export async function profile(row) {
   const refs = await db().query(
     `SELECT referred_first_name, referred_last_name, stage, reward_status, reward_amount, created_at FROM referrals
       WHERE source = 'link' AND ref_code = $1 AND stage IS DISTINCT FROM 'self' ORDER BY created_at DESC LIMIT 100`, [row.code]);
-  const materials = await materialsFor(conf.kind, vars);
+  const materials = await materialsFor(conf.kind, { ...vars, code: row.code });
   return {
     code: row.code, link, firstName: row.first_name || "", active: row.active, kind: conf.kind, materials,
     qr: { png: `${siteUrl()}/api/referral-link/qr?code=${row.code}&format=png`, svg: `${siteUrl()}/api/referral-link/qr?code=${row.code}&format=svg` },
@@ -320,15 +343,17 @@ export async function materialsFor(kind, vars = {}) {
   return rows.map((m) => ({
     id: m.id, title: m.title, description: m.description || "", mode: m.mode,
     // Files and links go through the counter (GET /api/referral-link/material?id=).
-    ...(m.mode === "text" ? { text: fill(m.body, vars) } : { href: `${siteUrl()}/api/referral-link/material?id=${m.id}`, fileName: m.file_name || "", size: m.file_size || null, mime: m.mime || "" }),
+    ...(m.mode === "text" ? { text: fill(m.body, vars) } : { href: `${siteUrl()}/api/referral-link/material?id=${m.id}${vars.code ? `&c=${vars.code}` : ""}`, fileName: m.file_name || "", size: m.file_size || null, mime: m.mime || "" }),
   }));
 }
 
 /** Count a download and return where it lives. null when it's off or unknown. */
-export async function materialUrl(id) {
+export async function materialUrl(id, code = null) {
   if (!/^[0-9a-f-]{36}$/i.test(String(id || ""))) return null;
   const rows = await db().query(
-    `UPDATE referral_materials SET downloads = downloads + 1 WHERE id = $1 AND active AND mode <> 'text' RETURNING url`, [id]);
+    `UPDATE referral_materials SET downloads = downloads + 1 WHERE id = $1 AND active AND mode <> 'text' RETURNING url, title, mode`, [id]);
+  const c = cleanCode(code);
+  if (rows[0] && c) await logEvent(c, "download", { title: rows[0].title, mode: rows[0].mode });
   return rows[0]?.url || null;
 }
 
@@ -343,12 +368,23 @@ export async function qrFor(code, format = "png") {
     : { type: "image/png", body: await QR.toBuffer(linkFor(row.code), { ...opts, width: 1200 }), name: `pacific-discovery-${row.code}.png` };
 }
 
+/** The referrer's own page reports a share (copy, WhatsApp, text, email…). */
+export async function trackShare(row, { type, channel, id }) {
+  if (type === "share" && SHARE_CHANNELS.includes(channel)) await logEvent(row.code, "share", { channel, ...(id ? { material: String(id).slice(0, 40) } : {}) });
+  else if (type === "qr" && ["png", "svg"].includes(channel)) await logEvent(row.code, "qr", { format: channel });
+  else throw Object.assign(new Error("Unknown activity."), { status: 422 });
+  return { ok: true };
+}
+
 /** The friend's invite page. Counts a view. null when the code is unknown or off. */
-export async function invite(code, { count = true } = {}) {
+export async function invite(code, { count = true, from = "" } = {}) {
   const row = await codeRow(code);
   const st = await settings();
   if (!row?.active || !st.enabled) return null;
-  if (count) await db().query(`UPDATE referral_codes SET clicks = clicks + 1, last_click_at = now() WHERE code = $1`, [row.code]);
+  if (count) {
+    await db().query(`UPDATE referral_codes SET clicks = clicks + 1, last_click_at = now() WHERE code = $1`, [row.code]);
+    await logEvent(row.code, "visit", { from: visitSource(from) });
+  }
   const referrer = `${row.first_name || "A friend"}${row.last_name ? ` ${initial(row.last_name)}` : ""}`.trim();
   const conf = settingsFor(st, row.referrer_kind, row);
   const vars = textVars(conf, { referrer, link: linkFor(row.code), orgName: row.org_name || "" });
@@ -378,6 +414,7 @@ export async function recordFriend({ code, email, first, last, applicationId = n
     `SELECT ref_code FROM referrals WHERE source = 'link' AND lower(referred_email) = $1 AND ref_code <> $2
         AND stage IS DISTINCT FROM 'duplicate' ORDER BY created_at LIMIT 1`, [friend, row.code]))[0];
   const stage = other ? "duplicate" : applicationId ? "applied" : "lead";
+  const prev = (await db().query(`SELECT stage FROM referrals WHERE source = 'link' AND ref_code = $1 AND lower(referred_email) = $2`, [row.code, friend]))[0];
   const rows = await db().query(
     `INSERT INTO referrals (source, ref_code, referrer_type, referrer_email, referrer_first_name, referrer_last_name,
         referred_email, referred_first_name, referred_last_name, application_id, quiz_response_id, attribution,
@@ -394,7 +431,11 @@ export async function recordFriend({ code, email, first, last, applicationId = n
     [row.code, referrerType(conf.kind), row.email, row.first_name, row.last_name, friend, first || null, last || null,
       applicationId, quizResponseId, JSON.stringify(attribution || {}), stage, other ? "void" : "none",
       conf.friendDiscount, other ? `Already referred through ${other.ref_code}` : null, row.hubspot_contact_id, conf.kind]);
-  return rows[0];
+  const r = rows[0];
+  const who = `${r.referred_first_name || "Someone"} ${initial(r.referred_last_name)}`.trim();
+  if (!prev) await logEvent(row.code, "referred", { friend: who, stage: r.stage, via: applicationId ? "application" : quizResponseId ? "quiz" : "" });
+  else if (prev.stage !== r.stage) await logEvent(row.code, "stage", { friend: who, stage: r.stage });
+  return r;
 }
 
 async function patchReferral(id, sync = {}, cols = {}) {
@@ -575,7 +616,10 @@ export async function runSweep({ log = console, limit = SWEEP_LIMIT, ids = null 
       }
       const cols = { checked_at: new Date().toISOString() };
       if (app && !ref.application_id) { cols.application_id = app.id; await markApplicationReferred(app.id, ref); }
-      if (stage !== ref.stage) { cols.stage = stage; cols.stage_at = new Date().toISOString(); out.advanced++; }
+      if (stage !== ref.stage) {
+        cols.stage = stage; cols.stage_at = new Date().toISOString(); out.advanced++;
+        await logEvent(ref.ref_code, "stage", { friend: `${ref.referred_first_name || "Someone"} ${initial(ref.referred_last_name)}`.trim(), stage });
+      }
       let next = await patchReferral(ref.id, {}, cols);
       // The reward is earned when the friend's tuition is paid in full.
       if (stage === "paid in full") {
@@ -587,7 +631,11 @@ export async function runSweep({ log = console, limit = SWEEP_LIMIT, ids = null 
           `UPDATE referrals SET reward_status = 'due', reward_due_at = now(), reward_amount = $2, reward_basis = $3,
               referrer_kind = COALESCE(referrer_kind, $4)
             WHERE id = $1 AND reward_status = 'none' RETURNING *`, [ref.id, r.amount, conf.commissionType === "percent" ? (base ? `${r.basis} paid` : r.basis) : null, conf.kind]))[0];
-        if (claimed) { out.due++; next = claimed; await rewardDueEmails(next, app, st, basis, log, conf); }
+        if (claimed) {
+          out.due++; next = claimed;
+          await logEvent(ref.ref_code, "reward_due", { friend: `${ref.referred_first_name || "Someone"} ${initial(ref.referred_last_name)}`.trim(), amount: Number(claimed.reward_amount) });
+          await rewardDueEmails(next, app, st, basis, log, conf);
+        }
       }
     } catch (err) {
       out.failed++;

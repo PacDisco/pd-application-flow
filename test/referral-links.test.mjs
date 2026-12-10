@@ -14,6 +14,7 @@ delete process.env.URL; // run syncs inline
 const appSchema = JSON.parse(readFileSync(new URL('../scripts/seed-schema.json', import.meta.url)));
 const { pool } = await setupDb(appSchema);
 await pool.query('TRUNCATE referral_logins, referral_codes, referrals CASCADE');
+await pool.query('TRUNCATE referral_events').catch(() => {});
 await pool.query(`DELETE FROM referral_settings`);
 await pool.query(`INSERT INTO referral_settings (id, settings) VALUES ('pd', $1)`, [JSON.stringify({ referrerReward: 400, friendDiscount: 300 })]);
 const up = fakeUpstreams();
@@ -431,6 +432,45 @@ await t('emails to referrers: preview, test, send by type, personalised, skip op
   assert.equal((await EM.run(e3.id, { gapMs: 0 })).cancelled, true);
   // Needs the service key.
   assert.equal((await call(handler, 'referral-link', 'email-send', draft)).status, 403);
+});
+
+await t('activity: sign-ins, visits (with source), shares, downloads, QR, referrals, stages, rewards, emails', async () => {
+  const ev = async (code, type) => (await pool.query(`SELECT detail FROM referral_events WHERE code = $1 AND type = $2 ORDER BY id`, [code, type])).rows.map((r) => r.detail);
+  assert.equal(RL.visitSource('https://l.instagram.com/?u=x'), 'Instagram');
+  assert.equal(RL.visitSource('https://web.whatsapp.com/'), 'WhatsApp');
+  assert.equal(RL.visitSource(''), 'direct');
+  assert.equal(RL.visitSource('https://www.somesite.nz/page'), 'somesite.nz');
+  const sam = (await pool.query(`SELECT code FROM referral_codes WHERE email = 'sam.alum@example.com'`)).rows[0].code;
+  await pool.query(`UPDATE referral_codes SET active = true WHERE code = $1`, [sam]);
+  assert.ok((await ev(sam, 'joined')).length === 1, 'joined when the link was made');
+  assert.ok((await ev(sam, 'signin')).length >= 1);
+  // A visit from WhatsApp; previews aren't logged.
+  await call(handler, 'referral-link', `invite?code=${sam}&from=${encodeURIComponent('https://web.whatsapp.com/')}`, null, { method: 'GET' });
+  await call(handler, 'referral-link', `invite?code=${sam}&preview=1`, null, { method: 'GET' });
+  assert.deepEqual((await ev(sam, 'visit')).map((d) => d.from), ['direct', 'WhatsApp']);
+  // Shares need their session.
+  const tok = await RL.loginToken(await RL.codeRow(sam));
+  const { session } = await RL.exchangeLogin(tok);
+  assert.equal((await call(handler, 'referral-link', 'track', { type: 'share', channel: 'whatsapp' }, { headers: { authorization: `Bearer ${session}` } })).status, 200);
+  assert.equal((await call(handler, 'referral-link', 'track', { type: 'share', channel: 'whatsapp' })).status, 401);
+  assert.equal((await call(handler, 'referral-link', 'track', { type: 'share', channel: 'carrier-pigeon' }, { headers: { authorization: `Bearer ${session}` } })).status, 422);
+  assert.deepEqual((await ev(sam, 'share')).map((d) => d.channel), ['whatsapp']);
+  // Download with their code; QR download.
+  const m = (await RL.profile(await RL.codeRow(sam))).materials.find((x) => x.href);
+  assert.match(m.href, new RegExp(`&c=${sam}$`));
+  await handler(new Request(m.href), {});
+  assert.equal((await ev(sam, 'download'))[0].title, m.title);
+  await handler(new Request(`https://apply.example.org/api/referral-link/qr?code=${sam}&format=svg&download=1`), {});
+  assert.deepEqual((await ev(sam, 'qr')).map((d) => d.format), ['svg']);
+  // Referrals and how far they got (from the earlier tests).
+  const referred = await ev(sam, 'referred');
+  assert.deepEqual(referred.map((d) => [d.friend, d.via]), [['Mia C.', 'quiz']]);
+  assert.deepEqual((await ev(sam, 'stage')).map((d) => d.stage), ['applied', 'enrolled', 'paid in full']);
+  assert.equal((await ev(sam, 'reward_due'))[0].amount, 400);
+  // Emails and unsubscribes (from the email test).
+  const agentEmails = (await pool.query(`SELECT count(*)::int n FROM referral_events WHERE type = 'email'`)).rows[0].n;
+  assert.ok(agentEmails >= 1);
+  assert.equal((await pool.query(`SELECT count(*)::int n FROM referral_events WHERE type = 'unsubscribe'`)).rows[0].n, 1);
 });
 
 await t('service routes need the key; send-link emails a 7-day sign-in', async () => {

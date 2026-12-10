@@ -118,6 +118,7 @@ Students and alumni get a personal link to share. Full description in pd-dashboa
 - API: `netlify/functions/referral-links.mjs` (`/api/referral-link/*`).
 - Materials: each referrer's page lists the files, links and texts tagged for their type (`referral_materials`, managed in the dashboard), plus a QR code of their link (`/api/referral-link/qr?code=&format=png|svg`, uses the `qrcode` package). Downloads are counted at `/api/referral-link/material?id=`.
 - Emails to referrers: written in the dashboard (Referral links → Emails), sent by `_lib/referral-emails.mjs` through `referral-email-background.mjs` (finished by the hourly run if interrupted). Placeholders `{first_name} {link} {page} {org} {reward} {discount}`; unsubscribe at `/api/referral-link/unsubscribe` sets `referral_codes.email_opt_out`.
+- Activity: `logEvent()` in `_lib/referral-links.mjs` writes `referral_events` (sign-ins, visits with source from `?from=` (the visitor's `document.referrer`), shares reported by the referrer's page to `POST /api/referral-link/track`, downloads, QR downloads, referrals, stage changes, rewards, emails, unsubscribes). Shown in the dashboard under Referral links → Activity.
 - Setup: run pd-dashboard's `MIGRATION-referral-links.sql`. No new environment variables: it uses `SMTP_USER`/`SMTP_PASS`, `HUBSPOT_TOKEN`, `APPLY_SITE_URL` and `APPLY_SERVICE_KEY`. Optional `REFERRAL_PIPELINES` (comma-separated pipeline names or ids) counts more pipelines as "on a trip".
 - Tests: `node test/referral-links.test.mjs`, `node test/referral.smoke.mjs` (needs TEST_PG_URL).
 

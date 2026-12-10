@@ -127,6 +127,16 @@ function materialsHtml(p) {
       <div><button class="btn btn--sm" type="button" data-copy-text="${esc(m.id)}">Copy</button></div></div>`).join('')}`;
 }
 
+/** Tell Activity about a share. Fire and forget. */
+function track(channel, extra = {}) {
+  const session = store.get(SESSION_KEY);
+  if (!session) return;
+  try {
+    fetch('/api/referral-link/track', { method: 'POST', keepalive: true, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session}` },
+      body: JSON.stringify({ type: 'share', channel, ...extra }) }).catch(() => {});
+  } catch { /* ignore */ }
+}
+
 function showProfile(p) {
   const share = (msg) => ({
     whatsapp: `https://wa.me/?text=${encodeURIComponent(msg)}`,
@@ -163,11 +173,14 @@ function showProfile(p) {
   const msg = $('#msg');
   const refresh = () => { const s = share(msg.value); $('#wa').href = s.whatsapp; $('#sms').href = s.sms; $('#mail').href = s.email; };
   msg.addEventListener('input', refresh); refresh();
-  $('#copy-link').onclick = () => copy(p.link, 'Link copied');
-  $('#copy-msg').onclick = () => copy(msg.value, 'Message copied');
-  $('#native').onclick = async () => { try { await navigator.share({ title: 'Pacific Discovery', text: msg.value }); } catch { /* cancelled */ } };
+  $('#copy-link').onclick = () => { copy(p.link, 'Link copied'); track('copy_link'); };
+  $('#copy-msg').onclick = () => { copy(msg.value, 'Message copied'); track('copy_message'); };
+  $('#native').onclick = async () => { try { await navigator.share({ title: 'Pacific Discovery', text: msg.value }); track('native'); } catch { /* cancelled */ } };
+  $('#wa').addEventListener('click', () => track('whatsapp'));
+  $('#sms').addEventListener('click', () => track('sms'));
+  $('#mail').addEventListener('click', () => track('email'));
   $('#out').onclick = () => { store.del(SESSION_KEY); askEmail(); };
-  $$('[data-copy-text]').forEach((b) => { b.onclick = () => copy($(`#mt-${b.dataset.copyText}`).value, 'Copied'); });
+  $$('[data-copy-text]').forEach((b) => { b.onclick = () => { copy($(`#mt-${b.dataset.copyText}`).value, 'Copied'); track('copy_text', { id: b.dataset.copyText }); }; });
 }
 
 // ── /r/<code> ────────────────────────────────────────────────────────────────
@@ -192,7 +205,9 @@ async function invite() {
   const preview = new URL(location.href).searchParams.get('preview') === '1';
   let inv = null;
   if (/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(code)) {
-    try { inv = (await api(`invite?code=${encodeURIComponent(code)}${preview ? '&preview=1' : ''}`)).invite; } catch { inv = null; }
+    // `from` = the site they clicked the link on (WhatsApp, Instagram…), for the referrer's Activity.
+    const from = document.referrer && !document.referrer.startsWith(location.origin) ? `&from=${encodeURIComponent(document.referrer.slice(0, 300))}` : '';
+    try { inv = (await api(`invite?code=${encodeURIComponent(code)}${preview ? '&preview=1' : ''}${from}`)).invite; } catch { inv = null; }
   }
   const site = 'https://www.pacificdiscovery.org/';
   if (!inv) {

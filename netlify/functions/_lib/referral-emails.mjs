@@ -13,7 +13,7 @@ import crypto from "node:crypto";
 import { db } from "./db.mjs";
 import { siteUrl } from "./http.mjs";
 import { sendMail } from "./notify.mjs";
-import { settings, settingsFor, textVars, fill, linkFor, loginToken, shell, SEND_LINK_TTL_DAYS } from "./referral-links.mjs";
+import { settings, settingsFor, textVars, fill, linkFor, loginToken, shell, SEND_LINK_TTL_DAYS, logEvent } from "./referral-links.mjs";
 import { KINDS, KIND_LABELS, cleanKind } from "../../../public/referral-links-kit.mjs";
 
 export const PLACEHOLDERS = ["first_name", "link", "org", "reward", "discount", "page"];
@@ -57,8 +57,9 @@ export const unsubUrl = (code) => `${siteUrl()}/api/referral-link/unsubscribe?c=
 
 export async function unsubscribe(code, token) {
   if (!code || !token || token !== unsubToken(code)) return false;
-  const rows = await db().query(`UPDATE referral_codes SET email_opt_out = true, email_opt_out_at = COALESCE(email_opt_out_at, now()) WHERE code = $1 RETURNING code`, [code]);
-  return rows.length > 0;
+  const rows = await db().query(`UPDATE referral_codes SET email_opt_out = true, email_opt_out_at = COALESCE(email_opt_out_at, now()) WHERE code = $1 AND NOT email_opt_out RETURNING code`, [code]);
+  if (rows[0]) await logEvent(code, "unsubscribe");
+  return rows.length > 0 || (await db().query(`SELECT 1 FROM referral_codes WHERE code = $1 AND email_opt_out`, [code])).length > 0;
 }
 
 // ── rendering ───────────────────────────────────────────────────────────────
@@ -164,6 +165,7 @@ export async function run(id, { budgetMs = RUN_BUDGET_MS, gapMs = SEND_GAP_MS, l
       await sendMail(message(row, render(row, st, e, { page, unsub }), unsub));
       sent++;
       await db().query(`UPDATE referral_email_recipients SET status = 'sent', sent_at = now(), error = NULL WHERE email_id = $1 AND code = $2`, [id, rec.code]);
+      await logEvent(rec.code, "email", { subject: e.subject.slice(0, 120), emailId: id });
     } catch (err) {
       failed++;
       log.error?.("[referral email]", id, rec.email, err.message);
