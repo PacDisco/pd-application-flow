@@ -15,6 +15,7 @@ const appSchema = JSON.parse(readFileSync(new URL('../scripts/seed-schema.json',
 const { pool } = await setupDb(appSchema);
 await pool.query('TRUNCATE referral_logins, referral_codes, referrals CASCADE');
 await pool.query('TRUNCATE referral_events').catch(() => {});
+await pool.query('TRUNCATE referral_profiles, referral_profile_images').catch(() => {});
 await pool.query(`DELETE FROM referral_settings`);
 await pool.query(`INSERT INTO referral_settings (id, settings) VALUES ('pd', $1)`, [JSON.stringify({ referrerReward: 400, friendDiscount: 300 })]);
 const up = fakeUpstreams();
@@ -471,6 +472,79 @@ await t('activity: sign-ins, visits (with source), shares, downloads, QR, referr
   const agentEmails = (await pool.query(`SELECT count(*)::int n FROM referral_events WHERE type = 'email'`)).rows[0].n;
   assert.ok(agentEmails >= 1);
   assert.equal((await pool.query(`SELECT count(*)::int n FROM referral_events WHERE type = 'unsubscribe'`)).rows[0].n, 1);
+});
+
+await t('invite pages: agents edit headline/text/logo/contact; approval; reject with note; approve; reset; lock', async () => {
+  const PR = await import('../netlify/functions/_lib/referral-profiles.mjs');
+  await pool.query(`UPDATE referral_codes SET active = true WHERE code IN ('heleen-abcd', 'tama-qrst')`);
+  RL.__resetSettings();
+  const heleen = await RL.codeRow('heleen-abcd');
+  const login = async (row) => (await RL.exchangeLogin(await RL.loginToken(row))).session;
+  const hs = await login(heleen);
+  const auth = { headers: { authorization: `Bearer ${hs}` } };
+  const svc = { headers: { 'x-apply-key': 'svc-key' } };
+  // Agents can edit by default; instructors can't.
+  const st0 = (await call(handler, 'referral-link', 'me', null, { method: 'GET', ...auth })).body.profile.page;
+  assert.equal(st0.allowed, true); assert.equal(st0.approval, true);
+  assert.match(st0.standard.headline, /^Heleen V\. recommends Pacific Discovery/);
+  const tama = await RL.codeRow('tama-qrst');
+  assert.equal((await PR.pageState(tama)).allowed, false);
+  assert.equal((await call(handler, 'referral-link', 'page-save', { headline: 'x' }, { headers: { authorization: `Bearer ${await login(tama)}` } })).status, 403);
+  // Validation.
+  const bad = await call(handler, 'referral-link', 'page-save', { text: 'Kijk op www.weg-wijs.nl', email: 'nope' }, auth);
+  assert.equal(bad.status, 422); assert.ok(bad.body.errors.text && bad.body.errors.email);
+  // Images: real PNG ok; a text file pretending to be PNG, or an SVG, isn't.
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+  const img = await call(handler, 'referral-link', 'page-image', { mime: 'image/png', data: png.toString('base64') }, auth);
+  assert.equal(img.status, 200, JSON.stringify(img.body));
+  assert.equal((await call(handler, 'referral-link', 'page-image', { mime: 'image/png', data: Buffer.from('<script>').toString('base64') }, auth)).status, 422);
+  assert.equal((await call(handler, 'referral-link', 'page-image', { mime: 'image/svg+xml', data: Buffer.from('<svg/>').toString('base64') }, auth)).status, 422);
+  // Submit → waits for approval; friends still see the standard page; admissions told.
+  const before = mails.length;
+  const draft = { headline: 'Heleen van Weg-Wijs raadt Pacific Discovery aan', text: 'Hallo! Wij helpen je graag met je tussenjaar. Je krijgt {discount} korting. ({reward})',
+    email: 'Heleen@Agency.nl', whatsapp: '+31 6 1234 5678', website: 'weg-wijs.nl', imageId: img.body.id };
+  const sub = await call(handler, 'referral-link', 'page-save', draft, auth);
+  assert.equal(sub.status, 200, JSON.stringify(sub.body)); assert.equal(sub.body.waiting, true);
+  assert.equal(sub.body.state.status, 'pending'); assert.equal(sub.body.state.pending.website, 'https://weg-wijs.nl/');
+  assert.ok(mails.slice(before).find((m) => /^Invite page changes to approve: Heleen Visser \(Weg-Wijs\)/.test(m.subject)));
+  let inv = (await call(handler, 'referral-link', 'invite?code=heleen-abcd&preview=1', null, { method: 'GET' })).body.invite;
+  assert.match(inv.headline, /^Heleen V\. recommends/); assert.equal(inv.contact.email, '');
+  // Reject needs a note; then it's emailed to them and shown on their page.
+  assert.equal((await call(handler, 'referral-link', 'page-review', { code: 'heleen-abcd', decision: 'reject' }, svc)).status, 422);
+  const m0 = mails.length;
+  assert.equal((await call(handler, 'referral-link', 'page-review', { code: 'heleen-abcd', decision: 'reject', note: 'Please take out the reward placeholder.', by: 'Megan' }, svc)).status, 200);
+  assert.match(mails.slice(m0).find((m) => m.to === 'heleen@agency.nl').text, /couldn't publish[\s\S]*take out the reward placeholder/);
+  assert.equal((await PR.pageState(heleen)).reviewNote, 'Please take out the reward placeholder.');
+  // They fix it and resubmit; approve → live.
+  await call(handler, 'referral-link', 'page-save', { ...draft, text: 'Hallo! Wij helpen je graag met je tussenjaar. Je krijgt {discount} korting.\n\n\n\nGroetjes' }, auth);
+  assert.equal((await call(handler, 'referral-link', 'page-review', { code: 'heleen-abcd', decision: 'approve', by: 'Megan' }, svc)).status, 200);
+  inv = (await call(handler, 'referral-link', 'invite?code=heleen-abcd&preview=1', null, { method: 'GET' })).body.invite;
+  assert.equal(inv.headline, 'Heleen van Weg-Wijs raadt Pacific Discovery aan');
+  assert.equal(inv.body, 'Hallo! Wij helpen je graag met je tussenjaar. Je krijgt $0 korting.\n\nGroetjes');
+  assert.deepEqual({ ...inv.contact, image: !!inv.contact.image }, { email: 'heleen@agency.nl', phone: '', whatsapp: '+31 6 1234 5678', website: 'https://weg-wijs.nl/', image: true });
+  assert.equal(inv.smallPrint, '', 'the small print stays ours');
+  const imgRes = await handler(new Request(inv.contact.image), {});
+  assert.equal(imgRes.status, 200); assert.equal(imgRes.headers.get('content-type'), 'image/png');
+  // {reward} is never filled into their own text.
+  await pool.query(`UPDATE referral_profiles SET live = jsonb_set(live, '{text}', '"Bonus: {reward}"') WHERE code = 'heleen-abcd'`);
+  inv = (await call(handler, 'referral-link', 'invite?code=heleen-abcd&preview=1', null, { method: 'GET' })).body.invite;
+  assert.equal(inv.body, 'Bonus: {reward}');
+  // Approval off → straight to live.
+  await pool.query(`UPDATE referral_settings SET settings = settings || '{"profileApproval": false}'::jsonb WHERE id = 'pd'`);
+  RL.__resetSettings();
+  const now = await call(handler, 'referral-link', 'page-save', { headline: 'Direct live', email: 'heleen@agency.nl' }, auth);
+  assert.equal(now.body.live, true);
+  assert.equal((await call(handler, 'referral-link', 'invite?code=heleen-abcd&preview=1', null, { method: 'GET' })).body.invite.headline, 'Direct live');
+  // Locked → can't edit; reset → back to the standard page.
+  await pool.query(`UPDATE referral_profiles SET locked = true WHERE code = 'heleen-abcd'`);
+  assert.equal((await call(handler, 'referral-link', 'page-save', { headline: 'x' }, auth)).status, 403);
+  assert.equal((await call(handler, 'referral-link', 'page-reset', { code: 'heleen-abcd', by: 'Megan' }, svc)).body.ok, true);
+  assert.match((await call(handler, 'referral-link', 'invite?code=heleen-abcd&preview=1', null, { method: 'GET' })).body.invite.headline, /^Heleen V\. recommends/);
+  await pool.query(`UPDATE referral_profiles SET locked = false WHERE code = 'heleen-abcd'`);
+  await pool.query(`UPDATE referral_settings SET settings = settings - 'profileApproval' WHERE id = 'pd'`);
+  RL.__resetSettings();
+  const actions = (await pool.query(`SELECT detail->>'action' a FROM referral_events WHERE code = 'heleen-abcd' AND type = 'page' ORDER BY id`)).rows.map((r) => r.a);
+  assert.deepEqual(actions, ['submitted', 'rejected', 'submitted', 'approved', 'published', 'reset']);
 });
 
 await t('service routes need the key; send-link emails a 7-day sign-in', async () => {

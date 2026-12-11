@@ -8,6 +8,9 @@
 //   GET  /api/referral-link/material?id=             counts a download, redirects to the file/link
 //   GET  /api/referral-link/qr?code=&format=png|svg  QR code of a referrer's link (&download=1 to save; logged)
 //   POST /api/referral-link/track   { type: 'share', channel }  Bearer <session>  a share, for Activity
+//   POST /api/referral-link/page-save | page-image | page-withdraw  Bearer <session>  their invite page
+//   GET  /api/referral-link/image?id=                a logo/photo on an invite page
+// Service: POST page-review { code, decision: approve|reject, note, by }, page-reset { code, by }
 // Service (x-apply-key, the dashboard):
 //   POST /api/referral-link/send-link { code }       email the person their link (+ a 7-day sign-in)
 //   POST /api/referral-link/sweep     { ids? }       run the reward sweep now
@@ -22,6 +25,7 @@
 import { json, readJson, errorResponse, serviceOk } from "./_lib/http.mjs";
 import * as RL from "./_lib/referral-links.mjs";
 import * as EM from "./_lib/referral-emails.mjs";
+import * as PR from "./_lib/referral-profiles.mjs";
 
 export const config = { path: "/api/referral-link/*" };
 
@@ -46,6 +50,12 @@ export default async (req, context) => {
       const to = await RL.materialUrl(url.searchParams.get("id"), url.searchParams.get("c"));
       return to ? Response.redirect(to, 302) : json({ error: "This file isn't available any more." }, 404);
     }
+    // Logos/photos referrers put on their invite page.
+    if (req.method === "GET" && route === "image") {
+      const img = await PR.image(url.searchParams.get("id"));
+      if (!img) return json({ error: "Not found" }, 404);
+      return new Response(img.bytes, { headers: { "Content-Type": img.mime, "Cache-Control": "public, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff" } });
+    }
     // QR code of a referrer's link, for flyers and booth signs.
     if (req.method === "GET" && route === "qr") {
       const q = await RL.qrFor(url.searchParams.get("code"), url.searchParams.get("format") === "svg" ? "svg" : "png");
@@ -61,7 +71,8 @@ export default async (req, context) => {
       return json({ profile: await RL.profile(row) });
     }
     if (req.method !== "POST") return json({ error: "Not found" }, 404);
-    const body = await readJson(req, 16 * 1024);
+    // Images (base64) are the only big bodies: 800 KB → ~1.1 MB.
+    const body = await readJson(req, route === "page-image" ? 1_200_000 : 16 * 1024);
     if (route === "request") {
       if (body.hp) return json({ ok: true }); // honeypot: look the same, do nothing
       const ip = context?.ip || req.headers.get("x-nf-client-connection-ip") || null;
@@ -70,6 +81,15 @@ export default async (req, context) => {
     }
     if (route === "login") return json(await RL.exchangeLogin(body.token));
     // The referrer's page reports shares (copy link, WhatsApp, text, email, …) for Activity.
+    // Their invite page: save (live or waiting for approval), upload a logo/photo, withdraw.
+    if (route === "page-save" || route === "page-image" || route === "page-withdraw") {
+      const row = await RL.bySession(bearer(req));
+      if (!row) return json({ error: "Please sign in again." }, 401);
+      if (route === "page-image") return json(await PR.saveImage(row, body));
+      if (route === "page-withdraw") return json(await PR.withdraw(row));
+      try { return json(await PR.submit(row, body)); }
+      catch (e) { if (e.errors) return json({ error: e.message, errors: e.errors }, e.status || 422); throw e; }
+    }
     if (route === "track") {
       const row = await RL.bySession(bearer(req));
       if (!row) return json({ error: "Please sign in again." }, 401);
@@ -78,6 +98,8 @@ export default async (req, context) => {
     if (!serviceOk(req)) return json({ error: "Forbidden" }, 403);
     if (route === "send-link") return json(await RL.sendLinkTo(body.code));
     if (route === "sweep") return json({ result: await RL.runSweep({ ids: Array.isArray(body.ids) ? body.ids : null }) });
+    if (route === "page-review") return json(await PR.review(body));
+    if (route === "page-reset") return json(await PR.reset(body));
     if (route === "email-preview") return json(await EM.preview(body));
     if (route === "email-test") return json(await EM.sendTest(body));
     if (route === "email-send") { const e = await EM.create(body); return json({ ok: true, email: e, ...(await EM.start(e.id)) }); }

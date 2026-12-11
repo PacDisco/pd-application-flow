@@ -28,6 +28,9 @@ export const DEFAULT_SETTINGS = {
   // The friend's invite page: no mention of the referrer's reward.
   inviteSmallPrint: 'The {discount} discount comes off tuition for a new student who applies through this link, in place of the pay-in-full discount. One discount per student.',
   notifyEmails: '',
+  // Invite pages referrers can personalise (logo/photo, note, contact details).
+  profileKinds: ['agent'],
+  profileApproval: true,
   emailReferrerOnEnrol: true,
 };
 
@@ -89,6 +92,9 @@ export function mergeSettings(saved) {
   value.referrerReward = money(value.referrerReward);
   value.friendDiscount = money(value.friendDiscount);
   value.enabled = value.enabled !== false && value.enabled !== 'false';
+  value.profileKinds = Array.isArray(saved?.profileKinds) ? saved.profileKinds.filter((k) => KINDS.includes(k)) : [...DEFAULT_SETTINGS.profileKinds];
+  value.profileApproval = saved?.profileApproval !== false && saved?.profileApproval !== 'false';
+
   value.kinds = {};
   for (const kind of Object.keys(KIND_DEFAULTS)) {
     const k = { ...KIND_DEFAULTS[kind] };
@@ -167,6 +173,8 @@ export function cleanSettings(input) {
     } else out[k] = String(v ?? '').trim().slice(0, 1200);
   }
   if (out.shareMessage && !out.shareMessage.includes('{link}')) errors.shareMessage = 'The share message needs {link} in it, or friends get no link.';
+  if ('profileKinds' in (input || {})) out.profileKinds = (Array.isArray(input.profileKinds) ? input.profileKinds : []).filter((k) => KINDS.includes(k));
+  if ('profileApproval' in (input || {})) out.profileApproval = !!input.profileApproval;
   if (input && input.kinds && typeof input.kinds === 'object') {
     out.kinds = {};
     for (const kind of Object.keys(KIND_DEFAULTS)) {
@@ -220,4 +228,49 @@ export function newCode(first, rand = globalThis.crypto.getRandomValues(new Uint
   let tail = '';
   for (const b of rand) tail += ALPHABET[b % ALPHABET.length];
   return `${slugName(first)}-${tail}`;
+}
+
+
+// ── invite pages referrers personalise ──────────────────────────────────────
+export const PROFILE_HEADLINE_MAX = 120;
+export const PROFILE_TEXT_MAX = 900;
+// headline + text replace the type's invite wording (in any language they like); the small print stays ours.
+export const PROFILE_FIELDS = ['headline', 'text', 'email', 'phone', 'whatsapp', 'website', 'imageId'];
+
+/** What a referrer may put on their invite page. → { profile, errors }. Pure (tested). */
+export function cleanProfile(input = {}) {
+  const errors = {};
+  const out = {};
+  const str = (v) => String(v ?? '').trim();
+  const headline = str(input.headline).replace(/\s+/g, ' ');
+  if (headline.length > PROFILE_HEADLINE_MAX) errors.headline = `Keep the headline under ${PROFILE_HEADLINE_MAX} characters.`;
+  else if (/https?:\/\/|www\./i.test(headline)) errors.headline = 'Put links in the website box.';
+  else if (headline) out.headline = headline;
+  const text = str(input.text).replace(/\r/g, '').replace(/\n{3,}/g, '\n\n');
+  if (text.length > PROFILE_TEXT_MAX) errors.text = `Keep the text under ${PROFILE_TEXT_MAX} characters.`;
+  else if (/https?:\/\/|www\./i.test(text)) errors.text = 'Put links in the website box, not the text.';
+  else if (text) out.text = text;
+  const email = str(input.email).toLowerCase();
+  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) errors.email = 'That email address doesn’t look right.';
+  else if (email) out.email = email.slice(0, 200);
+  for (const k of ['phone', 'whatsapp']) {
+    const v = str(input[k]);
+    if (!v) continue;
+    const digits = v.replace(/[^\d]/g, '');
+    if (!/^\+?[\d\s().-]{6,24}$/.test(v) || digits.length < 6 || digits.length > 16) errors[k] = 'Use a phone number with the country code, e.g. +31 6 1234 5678.';
+    else out[k] = v.replace(/\s+/g, ' ');
+  }
+  let site = str(input.website);
+  if (site && !/^https?:\/\//i.test(site)) site = `https://${site}`;
+  if (site) {
+    try { const u = new URL(site); if (!/^https?:$/.test(u.protocol) || !u.hostname.includes('.')) throw new Error(); out.website = u.toString().slice(0, 300); }
+    catch { errors.website = 'That website address doesn’t look right.'; }
+  }
+  if (input.imageId) { if (/^[0-9a-f-]{36}$/i.test(str(input.imageId))) out.imageId = str(input.imageId); else errors.imageId = 'Upload the image again.'; }
+  return { profile: out, errors };
+}
+
+/** Which fields differ between two profiles (for the approval view). Pure. */
+export function profileChanges(a = {}, b = {}) {
+  return PROFILE_FIELDS.filter((k) => (a?.[k] || '') !== (b?.[k] || ''));
 }

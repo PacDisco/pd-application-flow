@@ -72,7 +72,7 @@ export function withRef(attribution, raw) {
 }
 
 // ── activity log (dashboard → Referral links → Activity) ────────────────────
-export const EVENT_TYPES = ["joined", "signin", "visit", "share", "download", "qr", "referred", "stage", "reward_due", "reward_paid", "email", "unsubscribe"];
+export const EVENT_TYPES = ["joined", "signin", "visit", "share", "download", "qr", "referred", "stage", "reward_due", "reward_paid", "email", "unsubscribe", "page"];
 export const SHARE_CHANNELS = ["copy_link", "copy_message", "whatsapp", "sms", "email", "native", "copy_text"];
 
 /** Record one thing a referrer did (or that happened to their referrals). Never throws. */
@@ -313,8 +313,9 @@ export async function profile(row) {
     `SELECT referred_first_name, referred_last_name, stage, reward_status, reward_amount, created_at FROM referrals
       WHERE source = 'link' AND ref_code = $1 AND stage IS DISTINCT FROM 'self' ORDER BY created_at DESC LIMIT 100`, [row.code]);
   const materials = await materialsFor(conf.kind, { ...vars, code: row.code });
+  const page = await (await import("./referral-profiles.mjs")).pageState(row, st);
   return {
-    code: row.code, link, firstName: row.first_name || "", active: row.active, kind: conf.kind, materials,
+    code: row.code, link, firstName: row.first_name || "", active: row.active, kind: conf.kind, materials, page,
     qr: { png: `${siteUrl()}/api/referral-link/qr?code=${row.code}&format=png`, svg: `${siteUrl()}/api/referral-link/qr?code=${row.code}&format=svg` },
     intro: fill(conf.referrerIntro, vars), shareMessage: fill(conf.shareMessage, vars), smallPrint: fill(conf.smallPrint, vars),
     reward: vars.reward, discount: vars.discount, clicks: row.clicks || 0,
@@ -388,11 +389,19 @@ export async function invite(code, { count = true, from = "" } = {}) {
   const referrer = `${row.first_name || "A friend"}${row.last_name ? ` ${initial(row.last_name)}` : ""}`.trim();
   const conf = settingsFor(st, row.referrer_kind, row);
   const vars = textVars(conf, { referrer, link: linkFor(row.code), orgName: row.org_name || "" });
+  // Their own headline/text, logo and contact details (approved), if they've set any.
+  const PR = await import("./referral-profiles.mjs");
+  const own = PR.publicProfile((await PR.getProfile(row.code)).live);
+  // Their wording only gets the safe placeholders — never {reward}.
+  const safe = { referrer, org: vars.org, discount: vars.discount };
   return {
-    code: row.code, referrer, firstName: row.first_name || "", kind: conf.kind,
+    code: row.code, referrer, firstName: row.first_name || "", kind: conf.kind, org: row.org_name || "",
     // Friend-facing: never the referrer's reward or commission.
-    headline: fill(conf.inviteHeadline, vars), body: fill(conf.inviteBody, vars), smallPrint: fill(conf.inviteSmallPrint, vars),
+    headline: own.headline ? fill(own.headline, safe) : fill(conf.inviteHeadline, vars),
+    body: own.text ? fill(own.text, safe) : fill(conf.inviteBody, vars),
+    smallPrint: fill(conf.inviteSmallPrint, vars),
     discount: conf.friendDiscount > 0 ? vars.discount : "",
+    contact: { email: own.email || "", phone: own.phone || "", whatsapp: own.whatsapp || "", website: own.website || "", image: own.image || "" },
   };
 }
 

@@ -84,3 +84,18 @@ table.refs{width:100%;border-collapse:collapse;font-size:15px;margin-top:6px}
 .mat-body b{color:var(--ink)}
 .mat-acts{display:flex;gap:6px;flex:none}
 @media (max-width:520px){.mat{flex-wrap:wrap}.mat-acts{width:100%}.mat-acts .btn{flex:1}}
+
+/* invite page: their logo + contact block */
+.hero--logo{position:relative;padding-right:150px}
+.hero-logo{position:absolute;top:24px;right:24px;width:104px;height:104px;object-fit:contain;background:#fff;border-radius:14px;padding:8px;box-shadow:0 4px 14px rgba(0,0,0,.12)}
+.hero p+p{margin-top:10px}
+@media (max-width:520px){.hero--logo{padding-right:20px}.hero-logo{position:static;width:80px;height:80px;margin:0 0 12px;display:block}}
+.ask{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;background:var(--soft);border:1px solid #cfe5ea;border-radius:12px;padding:12px 14px;margin:4px 0 14px}
+.ask>div:first-child{display:flex;flex-direction:column}
+.ask b{color:var(--ink)}
+.ask-btns{display:flex;gap:6px;flex-wrap:wrap}
+/* their invite page editor */
+.pg-img{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.pg-img img{width:72px;height:72px;object-fit:contain;border:1px solid var(--line);border-radius:10px;background:#fff;padding:4px}
+.pg-grid{display:grid;grid-template-columns:1fr 1fr;gap:0 12px}
+@media (max-width:520px){.pg-grid{grid-template-columns:1fr}}

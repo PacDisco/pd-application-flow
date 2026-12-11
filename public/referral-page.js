@@ -103,6 +103,71 @@ const fileKind = (m) => {
   return ext && ext.length <= 4 ? ext : 'File';
 };
 
+/** "Your invite page": headline, text, logo/photo and contact details, saved live or for approval. */
+function pageEditorHtml(p) {
+  const pg = p.page;
+  if (!pg || !pg.allowed) return '';
+  const cur = pg.pending || pg.live || {};
+  const img = pg.pending ? pg.images.pending : pg.images.live;
+  const status = pg.status === 'pending'
+    ? `<p class="okbox">Your changes are waiting for approval. Your page stays as it is until then. <button class="btn btn--link" type="button" id="pg-withdraw">Withdraw changes</button></p>`
+    : pg.status === 'rejected' ? `<p class="err">Your changes weren't published yet: ${esc(pg.reviewNote)} Edit them below and send them again.</p>` : '';
+  return `
+    <h2 class="serif">Your invite page</h2>
+    <p class="muted" style="margin:0 0 12px">Make the page people see when they open your link your own: your words (in any language), your logo or photo, and how to reach you. <a href="${esc(p.link)}?preview=1" target="_blank" rel="noopener">See your page</a>${pg.approval ? '. Changes go live once our team has checked them.' : '.'}</p>
+    ${status}
+    <form id="pg" novalidate>
+      <div class="field"><label for="pg-headline">Headline</label><input class="inp" id="pg-headline" maxlength="120" value="${esc(cur.headline || '')}" placeholder="${esc(pg.standard.headline)}"></div>
+      <div class="field"><label for="pg-text">Text <span class="small">(leave empty to use ours, shown in grey)</span></label><textarea class="inp" id="pg-text" maxlength="900" rows="5" placeholder="${esc(pg.standard.text)}">${esc(cur.text || '')}</textarea>
+        <span class="small"><button class="btn btn--link" type="button" id="pg-start">Start from our text</button> · No links here; use the website box.</span></div>
+      <div class="field"><label>Logo or photo <span class="small">(PNG, JPEG or WebP, under 800 KB)</span></label>
+        <div class="pg-img"><img id="pg-img" src="${esc(img || '')}" alt="" ${img ? '' : 'hidden'}><input type="file" id="pg-file" accept="image/png,image/jpeg,image/webp"><button class="btn btn--link" type="button" id="pg-noimg" ${img ? '' : 'hidden'}>Remove</button></div></div>
+      <div class="pg-grid">
+        <div class="field"><label for="pg-email">Email</label><input class="inp" id="pg-email" type="email" value="${esc(cur.email || '')}" placeholder="you@agency.com"></div>
+        <div class="field"><label for="pg-whatsapp">WhatsApp</label><input class="inp" id="pg-whatsapp" value="${esc(cur.whatsapp || '')}" placeholder="+31 6 1234 5678"></div>
+        <div class="field"><label for="pg-phone">Phone</label><input class="inp" id="pg-phone" value="${esc(cur.phone || '')}" placeholder="+31 20 123 4567"></div>
+        <div class="field"><label for="pg-website">Website</label><input class="inp" id="pg-website" value="${esc(cur.website || '')}" placeholder="www.youragency.com"></div>
+      </div>
+      <p class="err hidden" id="pg-err" role="alert"></p>
+      <button class="btn btn--primary" type="submit" id="pg-save">${pg.approval ? 'Send for approval' : 'Save'}</button>
+    </form>`;
+}
+
+function wirePageEditor(p) {
+  const f = $('#pg');
+  if (!f) return;
+  let imageId = (p.page.pending || p.page.live || {}).imageId || '';
+  const err = (m) => { const e = $('#pg-err'); e.textContent = m || ''; e.classList.toggle('hidden', !m); };
+  $('#pg-start').onclick = () => { if (!$('#pg-text').value.trim()) $('#pg-text').value = p.page.standard.text; if (!$('#pg-headline').value.trim()) $('#pg-headline').value = p.page.standard.headline; $('#pg-text').focus(); };
+  $('#pg-noimg').onclick = () => { imageId = ''; $('#pg-img').hidden = true; $('#pg-noimg').hidden = true; $('#pg-file').value = ''; };
+  $('#pg-file').onchange = async (e) => {
+    const file = e.target.files[0]; if (!file) return;
+    err();
+    if (file.size > 800 * 1024) { err('That image is too big. Use one under 800 KB.'); e.target.value = ''; return; }
+    try {
+      const data = await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(',')[1] || ''); r.onerror = rej; r.readAsDataURL(file); });
+      const out = await api('page-image', { method: 'POST', body: { mime: file.type, data }, session: store.get(SESSION_KEY) });
+      imageId = out.id; $('#pg-img').src = out.url; $('#pg-img').hidden = false; $('#pg-noimg').hidden = false;
+    } catch (x) { err(x.message); e.target.value = ''; }
+  };
+  $('#pg-withdraw')?.addEventListener('click', async () => {
+    try { const out = await api('page-withdraw', { method: 'POST', body: {}, session: store.get(SESSION_KEY) }); p.page = out.state; showProfile(p); toast('Changes withdrawn'); }
+    catch (x) { err(x.message); }
+  });
+  f.addEventListener('submit', async (e) => {
+    e.preventDefault(); err();
+    const body = { headline: $('#pg-headline').value, text: $('#pg-text').value, email: $('#pg-email').value, whatsapp: $('#pg-whatsapp').value,
+      phone: $('#pg-phone').value, website: $('#pg-website').value, imageId };
+    $('#pg-save').disabled = true;
+    try {
+      const out = await api('page-save', { method: 'POST', body, session: store.get(SESSION_KEY) });
+      p.page = out.state; showProfile(p);
+      toast(out.unchanged ? 'No changes to save' : out.waiting ? 'Sent for approval' : 'Your page is updated');
+      document.querySelector('#pg')?.scrollIntoView({ block: 'center' });
+    } catch (x) { err(x.message); $('#pg-save').disabled = false; }
+  });
+}
+
 /** Materials for this referrer's type, plus their QR code. */
 function materialsHtml(p) {
   const files = (p.materials || []).filter((m) => m.mode !== 'text');
@@ -158,6 +223,7 @@ function showProfile(p) {
       <a class="btn btn--sm" id="mail">Email</a>
       <button class="btn btn--sm" type="button" id="copy-msg">Copy message</button>
     </div>
+    ${pageEditorHtml(p)}
     ${materialsHtml(p)}
     <h2 class="serif">Your referrals</h2>
     <div class="stats">
@@ -180,6 +246,7 @@ function showProfile(p) {
   $('#sms').addEventListener('click', () => track('sms'));
   $('#mail').addEventListener('click', () => track('email'));
   $('#out').onclick = () => { store.del(SESSION_KEY); askEmail(); };
+  wirePageEditor(p);
   $$('[data-copy-text]').forEach((b) => { b.onclick = () => { copy($(`#mt-${b.dataset.copyText}`).value, 'Copied'); track('copy_text', { id: b.dataset.copyText }); }; });
 }
 
@@ -198,6 +265,23 @@ function withUtm(base, code) {
   u.searchParams.set('utm_campaign', 'referral-link');
   u.searchParams.set('utm_content', code);
   return u.toString();
+}
+
+/** Plain text → paragraphs (blank line = new paragraph). */
+const paras = (t) => String(t || '').split(/\n{2,}/).map((x) => `<p>${esc(x).replace(/\n/g, '<br>')}</p>`).join('');
+const digits = (v) => String(v || '').replace(/[^\d+]/g, '');
+
+/** "Questions? Ask Heleen" with their email/WhatsApp/phone/website, when they've added any. */
+function contactHtml(inv) {
+  const c = inv.contact || {};
+  const links = [
+    c.whatsapp && `<a class="btn btn--sm" href="https://wa.me/${esc(digits(c.whatsapp).replace(/^\+/, ''))}" target="_blank" rel="noopener">WhatsApp</a>`,
+    c.email && `<a class="btn btn--sm" href="mailto:${esc(c.email)}">Email</a>`,
+    c.phone && `<a class="btn btn--sm" href="tel:${esc(digits(c.phone))}">Call ${esc(c.phone)}</a>`,
+    c.website && `<a class="btn btn--sm" href="${esc(c.website)}" target="_blank" rel="noopener nofollow">Website</a>`,
+  ].filter(Boolean);
+  if (!links.length) return '';
+  return `<div class="ask"><div><b>Questions? Ask ${esc(inv.firstName || inv.referrer)}${inv.org ? ` at ${esc(inv.org)}` : ''}</b><span class="small">They'll help you with your application.</span></div><div class="ask-btns">${links.join('')}</div></div>`;
 }
 
 async function invite() {
@@ -219,11 +303,13 @@ async function invite() {
   }
   if (!preview) setRefCookie(inv.code);
   document.title = `${inv.referrer} invited you — Pacific Discovery`;
+  const c = inv.contact || {};
   view().innerHTML = `
-    <div class="hero">
+    <div class="hero${c.image ? ' hero--logo' : ''}">
+      ${c.image ? `<img class="hero-logo" src="${esc(c.image)}" alt="${esc(inv.org || inv.referrer)}">` : ''}
       ${inv.discount ? `<span class="badge">${esc(inv.discount)} off your tuition</span>` : ''}
       <h1 class="serif">${esc(inv.headline)}</h1>
-      <p>${esc(inv.body)}</p>
+      ${paras(inv.body)}
     </div>
     <div class="inv-body">
       <ul class="facts">
@@ -236,6 +322,7 @@ async function invite() {
         <a class="btn btn--green" href="${esc(withUtm('/quiz', inv.code))}">Take the gap year quiz</a>
         <a class="btn" href="${esc(withUtm(site, inv.code))}">Explore programs</a>
       </div>
+      ${contactHtml(inv)}
       <p class="small">Not ready yet? This invite is saved on this device for ${REF_DAYS} days, so come back any time. ${esc(inv.smallPrint)}</p>
     </div>`;
 }

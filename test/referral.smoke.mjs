@@ -13,6 +13,7 @@ const schema = JSON.parse(readFileSync(new URL('../scripts/seed-schema.json', im
 const { pool } = await setupDb(schema);
 await pool.query('TRUNCATE referral_logins, referral_codes, referrals CASCADE');
 await pool.query('TRUNCATE referral_materials');
+await pool.query('TRUNCATE referral_profiles, referral_profile_images');
 await pool.query(`INSERT INTO referral_materials (title, description, mode, url, file_name, file_size, kinds, sort) VALUES
   ('2027 program brochure', 'All programs, print-ready', 'file', 'https://example.org/brochure.pdf', 'brochure.pdf', 2400000, '{}', 1),
   ('Instagram story graphics', 'Canva templates you can edit', 'link', 'https://www.canva.com/design/abc', NULL, NULL, '{student}', 2),
@@ -90,6 +91,50 @@ await t('unknown code: friendly page, no cookie', async () => {
   assert.equal((await ctx.cookies()).find((c) => c.name === 'pd_ref'), undefined);
   await shot(page, 'desktop-4-inactive');
   await ctx.close();
+});
+
+await t('agent edits their invite page (logo, own words, contact) → approval → friends see it', async () => {
+  const RL = await import('../netlify/functions/_lib/referral-links.mjs');
+  const PR = await import('../netlify/functions/_lib/referral-profiles.mjs');
+  RL.__resetSettings();
+  await pool.query(`INSERT INTO referral_codes (code, email, first_name, last_name, referrer_kind, org_name) VALUES ('heleen-k2m4', 'heleen@agency.nl', 'Heleen', 'Visser', 'agent', 'Weg-Wijs') ON CONFLICT DO NOTHING`);
+  const token = await RL.loginToken(await RL.codeRow('heleen-k2m4'));
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const page = await ctx.newPage();
+  page.on('pageerror', (e) => errors.push(`agent: ${e.message}`));
+  await page.goto(`${base}/referrals?login=${token}`);
+  await page.getByRole('heading', { name: 'Your invite page' }).waitFor();
+  await page.click('#pg-start');
+  assert.match(await page.inputValue('#pg-headline'), /^Heleen V\. recommends/);
+  await page.fill('#pg-headline', 'Heleen van Weg-Wijs raadt Pacific Discovery aan');
+  await page.fill('#pg-text', 'Hallo! Wij begeleiden al jaren Nederlandse studenten bij hun tussenjaar.\n\nNeem gerust contact op.');
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+  await page.setInputFiles('#pg-file', { name: 'logo.png', mimeType: 'image/png', buffer: png });
+  await page.waitForFunction(() => !document.querySelector('#pg-img').hidden);
+  await page.fill('#pg-whatsapp', '+31 6 1234 5678'); await page.fill('#pg-email', 'heleen@agency.nl'); await page.fill('#pg-website', 'weg-wijs.nl');
+  await shot(page, 'desktop-5-agent-editor');
+  await page.click('#pg-save');
+  await page.locator('.okbox', { hasText: 'waiting for approval' }).waitFor();
+  // Not live yet.
+  const friend = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const fp = await friend.newPage();
+  await fp.goto(`${base}/r/heleen-k2m4`);
+  await fp.getByRole('heading', { name: /Heleen V\. recommends/ }).waitFor();
+  // Approve → live.
+  await PR.review({ code: 'heleen-k2m4', decision: 'approve', by: 'Megan' });
+  await fp.goto(`${base}/r/heleen-k2m4`);
+  await fp.getByRole('heading', { name: 'Heleen van Weg-Wijs raadt Pacific Discovery aan' }).waitFor();
+  assert.equal(await fp.locator('.hero p').count(), 2, 'blank line = new paragraph');
+  assert.ok(await fp.locator('.hero-logo').evaluate((i) => i.complete && i.naturalWidth > 0));
+  assert.match(await fp.locator('.ask').textContent(), /Questions\? Ask Heleen at Weg-Wijs/);
+  assert.equal(await fp.getByRole('link', { name: 'WhatsApp' }).getAttribute('href'), 'https://wa.me/31612345678');
+  await shot(fp, 'desktop-6-agent-invite');
+  const mob = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const mp = await mob.newPage();
+  await mp.goto(`${base}/r/heleen-k2m4?preview=1`);
+  await mp.getByRole('heading', { name: /raadt Pacific Discovery aan/ }).waitFor();
+  await shot(mp, 'mobile-6-agent-invite');
+  await ctx.close(); await friend.close(); await mob.close();
 });
 
 assert.deepEqual(errors, []);
