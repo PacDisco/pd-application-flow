@@ -314,7 +314,7 @@ to `META_PIXEL_ID`.
 
 ## Testing the flow by hand (preview mode)
 
-The quiz has the same switch: `/quiz?preview=1` scores locally and sends nothing.
+The quiz has the same switch: `/quiz?preview=1` scores locally and sends nothing. Add `&result=<key>` (e.g. `/quiz?preview=1&result=result1`) to open one result page straight away, with links to switch between results — the dashboard's Quiz → Results tab links to these.
 
 Open `https://apply.pacificdiscovery.org/?preview=1` (or **Test the flow ↗** in the dashboard editor). A yellow bar lets you jump to any screen, and **Fill in test answers** pre-fills both forms. You can also go straight to a screen with `&step=step2|interview|payment|done`.
 

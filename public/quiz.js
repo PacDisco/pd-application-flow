@@ -71,6 +71,14 @@ async function boot() {
   S.pages = (S.schema.steps.find((s) => s.key === 'quiz')?.sections || []).map((sec) => ({ kind: 'q', sec }));
   S.pages.push({ kind: 'contact' });
   if (S.preview) say('info', '<strong>Preview:</strong> answers are not saved and nothing is sent to HubSpot.');
+  // ?preview=1&result=<key> — go straight to one result page (used by the
+  // dashboard's "View live page" links), with a bar to switch between results.
+  const only = S.preview ? url.searchParams.get('result') : null;
+  if (only) {
+    const a = archetypeByKey(S.schema, only);
+    if (a) { resultJumpBar(only); showResult({ archetype: only, result: a }); return; }
+    say('bad', `<strong>Preview:</strong> there's no result called “${esc(only)}” in the published quiz.`);
+  }
   try {
     const st = JSON.parse(store.get(STATE_KEY) || 'null');
     if (st && !S.preview) { S.values = st.values || {}; S.i = Math.min(st.i ?? -1, S.pages.length - 1); }
@@ -250,6 +258,16 @@ function rememberForApplication() {
 }
 
 // ── result ──────────────────────────────────────────────────────────────────
+function resultJumpBar(current) {
+  const base = new URL(location.href);
+  const links = (S.schema.archetypes || []).map((a) => {
+    base.searchParams.set('result', a.key);
+    const here = a.key === current;
+    return `<a href="${esc(base.pathname + base.search)}"${here ? ' aria-current="page" style="font-weight:700;text-decoration:none"' : ''}>${esc(a.name || a.key)}</a>`;
+  }).join(' · ');
+  say('info', `<strong>Preview of a result page</strong> (published version) — nothing is saved or sent.<br><span style="font-size:14px">Results: ${links}</span>`);
+}
+
 function showResult(out) {
   const a = out.result || {};
   const st = S.schema.settings || {};
