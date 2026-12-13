@@ -1,7 +1,9 @@
-// Background sync for one quiz response (see _lib/quiz.mjs). Body: { id, force? }.
+// Background work for one quiz response: the result email (_lib/quiz-email.mjs)
+// and the HubSpot sync (_lib/quiz.mjs). Body: { id, force? }.
 // Requires the x-apply-key service header.
 import { safeEqual } from "./_lib/http.mjs";
 import { publishedQuiz, syncQuiz } from "./_lib/quiz.mjs";
+import { sendResultEmail, logOnHubspot } from "./_lib/quiz-email.mjs";
 
 export const handler = async (event) => {
   const key = process.env.APPLY_SERVICE_KEY;
@@ -10,7 +12,11 @@ export const handler = async (event) => {
   let body;
   try { body = JSON.parse(event.body || "{}"); } catch { return { statusCode: 400, body: "Bad request" }; }
   const { schema } = await publishedQuiz({ fresh: true });
+  // Result email first (they're waiting for it), then HubSpot, then the email on
+  // the contact's timeline once the contact exists. Each step is once-only.
+  const email = await sendResultEmail(body.id, { schema });
   const result = await syncQuiz(body.id, { schema, force: !!body.force });
-  console.log("[quiz-sync]", body.id, JSON.stringify(result));
+  const logged = await logOnHubspot(body.id, { schema });
+  console.log("[quiz-sync]", body.id, JSON.stringify({ email, result, logged }));
   return { statusCode: 200, body: "ok" };
 };

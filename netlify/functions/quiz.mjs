@@ -3,6 +3,8 @@
 //   GET  /api/quiz/schema                        the published quiz
 //   POST /api/quiz/submit { values, hp, attribution } → { id, archetype, result }
 //   POST /api/quiz/resync { id, force }          (service key) re-send to HubSpot
+//   POST /api/quiz/email-test { schema, archetype, to }  (service key) test copy of the draft result email
+//   POST /api/quiz/email-send { id }             (service key) send a response's result email again
 //
 // Scoring happens here (quiz-kit.mjs); the browser only shows the result.
 
@@ -14,6 +16,7 @@ import { sanitizeAttribution } from "../../public/attribution-kit.mjs";
 import { withRef, recordFriend } from "./_lib/referral-links.mjs";
 import { publishedQuiz, createResponse, triggerQuizSync, syncQuiz } from "./_lib/quiz.mjs";
 import { trackQuiz, cleanEventId } from "./_lib/tracking.mjs";
+import { sendResultEmail, logOnHubspot, sendTest } from "./_lib/quiz-email.mjs";
 
 export const config = { path: "/api/quiz/*" };
 
@@ -30,6 +33,16 @@ export default async (req, context) => {
       if (!serviceOk(req)) return json({ error: "Forbidden" }, 403);
       const b = await readJson(req);
       return json({ result: await syncQuiz(b.id, { force: b.force !== false }) });
+    }
+    if (req.method === "POST" && (route === "email-test" || route === "email-send")) {
+      if (!serviceOk(req)) return json({ error: "Forbidden" }, 403);
+      const b = await readJson(req, 2 * 1024 * 1024);
+      if (route === "email-test") return json(await sendTest(b));
+      const out = await sendResultEmail(b.id, { force: true });
+      if (out.error) return json({ error: out.error }, 502);
+      if (out.skipped) return json({ error: `Not sent: ${out.skipped}.` }, 409);
+      await logOnHubspot(b.id);
+      return json(out);
     }
     return json({ error: "Not found" }, 404);
   } catch (err) {
@@ -61,7 +74,13 @@ async function submit(req, context) {
     await recordFriend({ code: row.attribution.ref, email: row.email, first: row.first_name, last: row.last_name, quizResponseId: row.id, attribution: row.attribution })
       .catch((err) => console.warn("[quiz] referral:", err.message));
   }
-  await Promise.allSettled([triggerQuizSync(row.id, { schema }), trackQuiz(row, { eventId: cleanEventId(body.eventId) })]);
+  const [sync] = await Promise.allSettled([triggerQuizSync(row.id, { schema }), trackQuiz(row, { eventId: cleanEventId(body.eventId) })]);
+  // The result email goes from the background function (quiz-sync-background.mjs);
+  // with no background function (local dev, tests) it's sent here.
+  if (sync.status !== "fulfilled" || sync.value?.mode !== "background") {
+    await sendResultEmail(row.id, { schema });
+    await logOnHubspot(row.id, { schema });
+  }
   const result = Q.archetypeByKey(schema, scored.archetype);
   return json({ id: row.id, archetype: scored.archetype, result, ranked: schema.settings?.showScores ? scored.ranked : undefined });
 }

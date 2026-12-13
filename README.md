@@ -181,6 +181,27 @@ Setup: run `MIGRATION-quiz.sql` (dashboard repo) in Neon; in the dashboard click
 form in both the Quiz and Apply Form settings, and publish both. Point the old
 quiz link (and any Cloudflare redirect) at `https://apply.pacificdiscovery.org/quiz`.
 
+### Result email
+
+Each person who finishes the quiz can be emailed their result, with wording
+that depends on the result. Written in the dashboard (Quiz → **Result email**):
+one shared subject and email with placeholders (`{first_name}`, `{result}`,
+`{headline}`, `{result_text}`, `{programs}`, `{button}`, `{link}`), plus for each
+result an optional subject and its own text (what `{result_text}` becomes; blank
+= the result page text). Off until switched on there and published. The
+dashboard preview and **Send me a test** use the same renderer as the real send
+(`renderResultEmail` in `public/quiz-kit.mjs`).
+
+- Sent by `quiz-sync-background.mjs` before the HubSpot sync (`_lib/quiz-email.mjs`),
+  from `APPLICANT_FROM_EMAIL` (default admissions@) through the `SMTP_USER` mailbox,
+  so it needs that mailbox's "Send mail as" for admissions@ (same as the application emails).
+- Once per response (claimed in `quiz_responses.sync.email`); at most 3 a day to one address.
+- Opens/clicks tracked (`email_sends.kind = 'quiz_result'`); the untracked copy is
+  logged on the HubSpot contact once the contact exists.
+- Status and **Email again** on the dashboard's Quiz → Responses.
+- Service routes (dashboard → here, `x-apply-key`): `POST /api/quiz/email-test`, `POST /api/quiz/email-send`.
+- No new environment variables or tables. Tests: `node test/quiz-email.test.mjs` (needs `TEST_PG_URL`).
+
 ## Tracking (Meta, Google, TikTok, GTM)
 
 The quiz and the application load ad / analytics tags from `/tracking.js`. The
