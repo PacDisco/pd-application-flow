@@ -134,7 +134,8 @@ export function lintQuiz(schema) {
 // Sent to the person who took the quiz, straight after they finish (pd-apply
 // _lib/quiz-email.mjs). Written in the dashboard: one shared subject + body,
 // and per result an optional subject and its own text. Plain text with
-// placeholders; a blank line starts a new paragraph; links become clickable.
+// placeholders; Enter = new line, a blank line = new paragraph, and each extra
+// blank line adds a line of space; links become clickable.
 //
 //   {first_name}  their first name ("there" if we don't have one)
 //   {result}      the result's name             {headline}  the result page heading
@@ -178,10 +179,22 @@ const P = 'margin:0 0 14px;font-size:15px;line-height:1.55;color:#2f2f2f';
 const linkify = (escaped) => escaped.replace(/(https?:\/\/[^\s<]+[^\s<.,;:!?)\]'"])/g, `<a href="$1" style="${LINK}">$1</a>`);
 const PROGRAMS_BLOCK = /\s*<div class="quiz-programs">([\s\S]*?<\/ul>)\s*<\/div>\s*/i;
 
+/**
+ * Plain text → paragraphs. A blank line starts a new paragraph; each EXTRA
+ * blank line adds one line of space (gap = how many extra lines before it).
+ */
+function paragraphs(text) {
+  const t = String(text || '').replace(/\r/g, '').replace(/[ \t]+$/gm, '').replace(/^\n+|\n+$/g, '');
+  if (!t) return [];
+  const parts = t.split(/(\n{2,})/);
+  const out = [];
+  for (let i = 0; i < parts.length; i += 2) out.push({ text: parts[i], gap: i ? parts[i - 1].length - 2 : 0 });
+  return out;
+}
+const spacer = (n) => (n > 0 ? `<div style="height:${n * 22}px;line-height:${n * 22}px;font-size:1px">&nbsp;</div>` : '');
 /** Plain text → email paragraphs. */
 function textBlocks(text) {
-  return String(text || '').trim().split(/\n{2,}/).filter((x) => x.trim())
-    .map((p) => `<p style="${P}">${linkify(escE(p.trim())).replace(/\n/g, '<br>')}</p>`).join('\n');
+  return paragraphs(text).map((p) => spacer(p.gap) + `<p style="${P}">${linkify(escE(p.text)).replace(/\n/g, '<br>')}</p>`).join('\n');
 }
 
 /**
@@ -288,21 +301,18 @@ export function renderResultEmail(schema, archetypeKey, { firstName = '', site =
   };
 
   const subject = fillText(String(a.email?.subject || '').trim() || e.subject).replace(/\s+/g, ' ').trim();
-  const paras = String(e.body || '').replace(/\r/g, '').trim().split(/\n{2,}/);
   const htmlParts = []; const textParts = [];
-  for (const p of paras) {
+  for (const { text: p, gap } of paragraphs(e.body)) {
     const only = /^\s*\{(result_text|programs|button)\}\s*$/.exec(p);
-    if (only) {
-      const b = blocks[only[1]];
-      if (b.html) htmlParts.push(b.html);
-      if (b.text) textParts.push(b.text);
-      continue;
+    let html; let text;
+    if (only) ({ html, text } = blocks[only[1]]);
+    else {
+      // A block token mixed into a sentence: drop in its text.
+      text = fillText(p).replace(/\{(result_text|programs|button)\}/g, (m, k) => blocks[k].text).replace(/^\n+|\n+$/g, '');
+      html = text.trim() ? `<p style="${P}">${linkify(escE(text)).replace(/\n/g, '<br>')}</p>` : '';
     }
-    // A block token mixed into a sentence: drop in its text.
-    const t = fillText(p).replace(/\{(result_text|programs|button)\}/g, (m, k) => blocks[k].text);
-    if (!t.trim()) continue;
-    htmlParts.push(`<p style="${P}">${linkify(escE(t.trim())).replace(/\n/g, '<br>')}</p>`);
-    textParts.push(t.trim());
+    if (html) htmlParts.push(spacer(gap) + html);
+    if (text) textParts.push('\n'.repeat(Math.max(0, gap)) + text);
   }
   const html = `<!doctype html><html><body style="margin:0;padding:0;background:#f4f6f7">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f4f6f7"><tr><td align="center" style="padding:24px 12px">
