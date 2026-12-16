@@ -13,7 +13,11 @@
 //   instructor  added by hand; a fixed amount per student by default
 //   parent      parents of students and alumni; added by hand (or in bulk by SQL);
 //               a fixed reward like students, with wording written for a parent
+//   advisor     gap-year/college advisors; added by hand. No reward and no friend
+//               discount, ever (NO_REWARD_KINDS / NO_DISCOUNT_KINDS): the link only
+//               records that the student came from them.
 // A friend discount of 0 means the friend keeps the pay-in-full discount.
+// Agents' and advisors' students never get a friend discount.
 
 export const DEFAULT_SETTINGS = {
   enabled: true,
@@ -29,7 +33,7 @@ export const DEFAULT_SETTINGS = {
   inviteSmallPrint: 'The {discount} discount comes off tuition for a new student who applies through this link, in place of the pay-in-full discount. One discount per student.',
   notifyEmails: '',
   // Invite pages referrers can personalise (logo/photo, note, contact details).
-  profileKinds: ['agent'],
+  profileKinds: ['agent', 'advisor'],
   profileApproval: true,
   emailReferrerOnEnrol: true,
 };
@@ -37,8 +41,12 @@ export const DEFAULT_SETTINGS = {
 /** Which setting keys hold wording (for the editor). */
 export const TEXT_KEYS = ['rewardLabel', 'referrerIntro', 'shareMessage', 'inviteHeadline', 'inviteBody', 'smallPrint', 'inviteSmallPrint'];
 
-export const KINDS = ['student', 'parent', 'agent', 'instructor'];
-export const KIND_LABELS = { student: 'Student / alum', parent: 'Parent', agent: 'Agent', instructor: 'Instructor' };
+export const KINDS = ['student', 'parent', 'agent', 'advisor', 'instructor'];
+export const KIND_LABELS = { student: 'Student / alum', parent: 'Parent', agent: 'Agent', advisor: 'Advisor', instructor: 'Instructor' };
+/** Referrer types that never earn a reward or commission. */
+export const NO_REWARD_KINDS = ['advisor'];
+/** Referrer types whose students never get a friend discount (they keep the pay-in-full discount). */
+export const NO_DISCOUNT_KINDS = ['agent', 'advisor'];
 export const cleanKind = (v) => (KINDS.includes(String(v)) ? String(v) : 'student');
 
 /** Parents, agents and instructors: amounts and wording (settings.kinds.parent / .agent / .instructor). */
@@ -65,6 +73,18 @@ export const KIND_DEFAULTS = {
     inviteHeadline: '{referrer} recommends Pacific Discovery',
     inviteBody: '{referrer}{org} recommends Pacific Discovery for your gap year. Small groups, expert instructors, and a semester or summer you\'ll talk about for years. Start your application through this page so they can support you along the way.',
     smallPrint: 'Commission is paid once the student\'s tuition has been paid in full, under the terms of your agreement with Pacific Discovery. One referrer per new student.',
+    inviteSmallPrint: '',
+  },
+  advisor: {
+    commissionType: 'fixed',
+    commission: 0,
+    friendDiscount: 0,
+    rewardLabel: '',
+    referrerIntro: "Share your personal link with students and families you advise. When a student applies through it, we know they came from you, and you can follow their progress on this page.",
+    shareMessage: "Here's Pacific Discovery, the gap year program I mentioned: small groups, expert instructors, semesters and summers for 17–22 year olds. Have a look and start an application through this link: {link}",
+    inviteHeadline: '{referrer} recommends Pacific Discovery',
+    inviteBody: '{referrer}{org} recommends Pacific Discovery for your gap year. Small groups, expert instructors, and a semester or summer you\'ll talk about for years. Start your application through this page so they can support you along the way.',
+    smallPrint: "Your link doesn't change the price for your students: there's no referral fee or referral discount, and they keep our usual discounts. One referrer per new student.",
     inviteSmallPrint: '',
   },
   instructor: {
@@ -102,6 +122,8 @@ export function mergeSettings(saved) {
     k.commissionType = k.commissionType === 'fixed' ? 'fixed' : 'percent';
     k.commission = money(k.commission);
     k.friendDiscount = money(k.friendDiscount);
+    if (NO_REWARD_KINDS.includes(kind)) { k.commissionType = 'fixed'; k.commission = 0; }
+    if (NO_DISCOUNT_KINDS.includes(kind)) k.friendDiscount = 0;
     value.kinds[kind] = k;
   }
   value.emailReferrerOnEnrol = value.emailReferrerOnEnrol !== false && value.emailReferrerOnEnrol !== 'false';
@@ -132,6 +154,8 @@ export function settingsFor(st, kind, code = null) {
   if (code && code.commission_value != null && code.commission_value !== '' && ['fixed', 'percent'].includes(code.commission_type)) {
     base.commissionType = code.commission_type; base.commission = money(code.commission_value); base.override = true;
   }
+  if (NO_REWARD_KINDS.includes(k)) { base.commissionType = 'fixed'; base.commission = 0; base.noReward = true; delete base.override; }
+  if (NO_DISCOUNT_KINDS.includes(k)) base.friendDiscount = 0;
   return { kind: k, ...base };
 }
 
@@ -147,7 +171,7 @@ export function rewardFor(conf, tuition) {
 /** Placeholder values. Works with the student settings (old shape) or a settingsFor() result. */
 export function textVars(st, extra = {}) {
   const conf = st.commissionType ? st : settingsFor(st, 'student');
-  const reward = fill(conf.rewardLabel || '{reward}', { reward: commissionText(conf.commissionType, conf.commission) });
+  const reward = conf.noReward ? '' : fill(conf.rewardLabel || '{reward}', { reward: commissionText(conf.commissionType, conf.commission) });
   const org = extra.orgName ? ` from ${extra.orgName}` : '';
   return { reward, discount: usd(conf.friendDiscount), org, ...extra };
 }

@@ -72,7 +72,7 @@ function askEmail(error = '') {
       <p class="err hidden" id="ferr" role="alert"></p>
       <button class="btn btn--primary" type="submit" id="go">Email me my link</button>
     </form>
-    <p class="small" style="margin-top:18px">Parents, agents and instructors: use the email address Pacific Discovery has on file for you. Counselors and partners: email <a href="mailto:admissions@pacificdiscovery.org">admissions@pacificdiscovery.org</a> and we'll take it from there.</p>`;
+    <p class="small" style="margin-top:18px">Parents, agents, advisors and instructors: use the email address Pacific Discovery has on file for you. Not set up yet? Email <a href="mailto:admissions@pacificdiscovery.org">admissions@pacificdiscovery.org</a> and we'll take it from there.</p>`;
   const f = $('#f');
   f.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -231,8 +231,8 @@ function showProfile(p) {
       <div class="stat"><b>${p.referrals.length}</b><span>people referred</span></div>
       <div class="stat"><b>${enrolled}</b><span>enrolled</span></div>
     </div>
-    ${p.referrals.length ? `<table class="refs"><thead><tr><th>Who</th><th>Where they're at</th><th>${rewardCol}</th></tr></thead><tbody>
-      ${p.referrals.map((r) => `<tr><td>${esc(r.name)}</td><td><span class="pill${/^Enrolled/.test(r.stage) ? ' pill--ok' : ' pill--info'}">${esc(r.stage)}</span></td><td>${r.reward ? `<span class="pill pill--ok">${esc(r.reward)}</span>` : '<span class="small">—</span>'}</td></tr>`).join('')}
+    ${p.referrals.length ? `<table class="refs"><thead><tr><th>Who</th><th>Where they're at</th>${p.noReward ? '' : `<th>${rewardCol}</th>`}</tr></thead><tbody>
+      ${p.referrals.map((r) => `<tr><td>${esc(r.name)}</td><td><span class="pill${/^Enrolled/.test(r.stage) ? ' pill--ok' : ' pill--info'}">${esc(r.stage)}</span></td>${p.noReward ? '' : `<td>${r.reward ? `<span class="pill pill--ok">${esc(r.reward)}</span>` : '<span class="small">—</span>'}</td>`}</tr>`).join('')}
       </tbody></table>` : '<p class="muted">No one yet. When someone takes the quiz or starts an application through your link, they show up here.</p>'}
     <p class="small" style="margin-top:22px">${esc(p.smallPrint)}</p>
     <p class="small"><button class="btn btn--link" type="button" id="out">Sign out</button></p>`;

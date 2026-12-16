@@ -43,7 +43,7 @@ export const REFERRER_TYPE = "Student / alum (referral link)";
 /** HubSpot pd_referrer_type for each kind of referrer. */
 export const referrerType = (kind) => `${KIND_LABELS[cleanKind(kind)]} (referral link)`;
 /** What the reward is called, per kind (emails, dashboard). */
-export const REWARD_WORD = { student: "referral reward", parent: "referral reward", agent: "commission", instructor: "referral bonus" };
+export const REWARD_WORD = { student: "referral reward", parent: "referral reward", agent: "commission", advisor: "referral", instructor: "referral bonus" };
 const HUBSPOT_PORTAL_ID = process.env.HUBSPOT_PORTAL_ID || "3855728";
 
 // ── settings ────────────────────────────────────────────────────────────────
@@ -318,7 +318,7 @@ export async function profile(row) {
     code: row.code, link, firstName: row.first_name || "", active: row.active, kind: conf.kind, materials, page,
     qr: { png: `${siteUrl()}/api/referral-link/qr?code=${row.code}&format=png`, svg: `${siteUrl()}/api/referral-link/qr?code=${row.code}&format=svg` },
     intro: fill(conf.referrerIntro, vars), shareMessage: fill(conf.shareMessage, vars), smallPrint: fill(conf.smallPrint, vars),
-    reward: vars.reward, discount: vars.discount, clicks: row.clicks || 0,
+    reward: vars.reward, discount: vars.discount, clicks: row.clicks || 0, noReward: !!conf.noReward,
     referrals: refs.map((r) => ({
       name: `${r.referred_first_name || "Someone"} ${initial(r.referred_last_name)}`.trim(),
       stage: STAGE_LABEL[r.stage] || "Interested",
@@ -634,6 +634,16 @@ export async function runSweep({ log = console, limit = SWEEP_LIMIT, ids = null 
       if (stage === "paid in full") {
         const code = await codeRow(ref.ref_code);
         const conf = settingsFor(st, code?.referrer_kind || ref.referrer_kind, code);
+        if (conf.noReward) {
+          // Advisors: nothing to pay. Close it so the sweep stops checking, and tell them their student is going.
+          const closed = (await db().query(
+            `UPDATE referrals SET reward_status = 'n/a', referrer_kind = COALESCE(referrer_kind, $2) WHERE id = $1 AND reward_status = 'none' RETURNING *`, [ref.id, conf.kind]))[0];
+          if (closed && st.emailReferrerOnEnrol) {
+            try { await sendMail(referrerEnrolledEmail(closed, st, conf)); await patchReferral(ref.id, { referrerEmail: ok() }); }
+            catch (err) { log.error?.("[referral sweep] referrer email:", err.message); await patchReferral(ref.id, { referrerEmail: fail(err) }); }
+          }
+          continue;
+        }
         const base = conf.commissionType === "percent" ? await tuitionPaid(app, contactId, pipesOk) : 0;
         const r = rewardFor(conf, base);
         const claimed = (await db().query(
@@ -721,7 +731,8 @@ export function loginEmail(row, token, st, { days = 0 } = {}) {
   const valid = days ? `${days} days` : `${LOGIN_TTL_MIN} minutes`;
   const conf = settingsFor(st, row.referrer_kind, row);
   const vars = textVars(conf, { link: linkFor(row.code) });
-  const offer = `When someone you refer enrolls and their tuition is paid in full, you get ${vars.reward}${conf.friendDiscount > 0 ? `, and they get ${vars.discount} off tuition` : ""}.`;
+  const offer = conf.noReward ? "When a student applies through your link, you can follow their progress on your referral page."
+    : `When someone you refer enrolls and their tuition is paid in full, you get ${vars.reward}${conf.friendDiscount > 0 ? `, and they get ${vars.discount} off tuition` : ""}.`;
   return {
     from: from(), to: row.email, replyTo: ADMISSIONS,
     subject: "Your Pacific Discovery referral link",
@@ -744,6 +755,16 @@ export function notFoundEmail(email) {
 export function referrerEnrolledEmail(ref, st, conf = settingsFor(st, ref.referrer_kind)) {
   const hi = ref.referrer_first_name ? `Hi ${ref.referrer_first_name},` : "Hi,";
   const friend = ref.referred_first_name || "Your friend";
+  if (conf.noReward) {
+    const who = ref.referred_first_name || "A student you referred";
+    return {
+      from: from(), to: ref.referrer_email, replyTo: ADMISSIONS,
+      subject: `${who} is going with Pacific Discovery!`,
+      text: `${hi}\n\n${who} is all set for their Pacific Discovery program, and they came through your link. Thank you for sending them our way.\n\nYour link still works: ${linkFor(ref.ref_code)}\n\nPacific Discovery`,
+      html: shell(`<p>${esc(hi)}</p><p><strong>${esc(who)}</strong> is all set for their Pacific Discovery program, and they came through your link. Thank you for sending them our way.</p>
+        <p>Your link still works: <a href="${esc(linkFor(ref.ref_code))}">${esc(linkFor(ref.ref_code))}</a></p>`),
+    };
+  }
   const amount = fill(conf.rewardLabel || "{reward}", { reward: usd(ref.reward_amount ?? conf.commission) });
   const reward = conf.kind === "student" ? `${amount} thank-you` : `${usd(ref.reward_amount ?? conf.commission)} ${REWARD_WORD[conf.kind]}`;
   const how = conf.kind === "agent" ? "it will be paid under your agreement with Pacific Discovery" : "our team will be in touch about how you'd like to receive it";

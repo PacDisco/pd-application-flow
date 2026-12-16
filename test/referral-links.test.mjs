@@ -328,6 +328,53 @@ await t('instructor: fixed bonus, own wording, discount from instructor settings
   assert.ok(mails.slice(before).find((m) => /^Referral bonus due: Tama Ngata \(\$250\)/.test(m.subject)));
 });
 
+await t('advisor: no fee and no discount, even if set; student keeps pay-in-full; paid in full closes it quietly', async () => {
+  // Someone tries to give advisors (and agents) money or discounts in settings, or a per-code override: all ignored.
+  await pool.query(`UPDATE referral_settings SET settings = settings || $1::jsonb WHERE id = 'pd'`, [JSON.stringify({ kinds: { advisor: { commission: 300, friendDiscount: 400 }, agent: { commission: 10, friendDiscount: 250 } } })]);
+  RL.__resetSettings();
+  const st = mergeSettings({ kinds: { advisor: { commission: 300, friendDiscount: 400 }, agent: { friendDiscount: 250 } } });
+  assert.equal(st.kinds.advisor.commission, 0); assert.equal(st.kinds.advisor.friendDiscount, 0); assert.equal(st.kinds.agent.friendDiscount, 0);
+  await pool.query(`INSERT INTO referral_codes (code, email, first_name, last_name, referrer_kind, org_name, commission_type, commission_value, created_by)
+    VALUES ('holly-hjkl', 'holly@interimprograms.com', 'Holly', 'Bull', 'advisor', 'Interim Programs', 'fixed', 750, 'Jake')`);
+  const inv = (await call(handler, 'referral-link', 'invite?code=holly-hjkl', null, { method: 'GET' })).body.invite;
+  assert.equal(inv.kind, 'advisor');
+  assert.match(inv.body, /^Holly B\. from Interim Programs recommends Pacific Discovery/);
+  assert.equal(inv.discount, '', 'no discount badge');
+  assert.doesNotMatch(JSON.stringify(inv), /\$|fee|commission|reward/i);
+  const row = (await pool.query(`SELECT * FROM referral_codes WHERE code = 'holly-hjkl'`)).rows[0];
+  const prof = await RL.profile(row);
+  assert.equal(prof.noReward, true); assert.equal(prof.reward, '');
+  assert.match(prof.smallPrint, /no referral fee or referral discount/);
+  assert.match(RL.loginEmail(row, 'tok', await RL.settings()).text, /follow their progress/);
+  // An application through Holly's link: recorded, no friend discount, pay-in-full discount kept.
+  const r = await call(apply, 'apply', 'start', {
+    values: { name: { first: 'Maya', last: 'Chen' }, preferredName: 'Maya', dob: '2008-05-06', email: 'maya@example.com', mobile: { cc: '1', number: '4155550123' }, gender: 'Female', program: 'South America Gap Semester', term: 'Spring 2027' },
+    attribution: { ref: 'holly-hjkl' },
+  }, { ip: '10.4.0.9' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const ref = (await pool.query(`SELECT * FROM referrals WHERE referred_email = 'maya@example.com'`)).rows[0];
+  assert.equal(ref.referrer_kind, 'advisor'); assert.equal(ref.referrer_type, 'Advisor (referral link)'); assert.equal(Number(ref.friend_discount), 0);
+  const app = (await pool.query(`SELECT id, enrolment FROM applications WHERE id = $1`, [ref.application_id])).rows[0];
+  assert.equal(app.enrolment?.referral, undefined, 'pay-in-full discount stays');
+  assert.match([...mails].reverse().find((m) => /^Referral: Maya Chen/.test(m.subject)).text, /No friend discount/);
+  // Paid in full: nothing due, no "due" alert, a plain thank-you to Holly, and the sweep stops checking.
+  await pool.query(`UPDATE applications SET enrolment = '{"deposit":{"status":"paid"},"schedule":[{"kind":"deposit","amount":2500,"status":"paid"},{"kind":"balance","amount":9000,"status":"paid"}]}'::jsonb WHERE id = $1`, [app.id]);
+  const before = mails.length;
+  const out = await RL.runSweep({ ids: [ref.id] });
+  assert.equal(out.due, 0, JSON.stringify(out));
+  const done = (await pool.query(`SELECT reward_status, reward_amount, stage FROM referrals WHERE id = $1`, [ref.id])).rows[0];
+  assert.deepEqual([done.reward_status, done.reward_amount, done.stage], ['n/a', null, 'paid in full']);
+  const sent = mails.slice(before);
+  assert.ok(!sent.find((m) => /due:/i.test(m.subject)), 'no due alert');
+  const thanks = sent.find((m) => m.to === 'holly@interimprograms.com');
+  assert.match(thanks.subject, /^Maya is going with Pacific Discovery!/);
+  assert.doesNotMatch(thanks.text, /\$|reward|commission|on its way/i);
+  assert.equal((await pool.query(`SELECT count(*)::int n FROM referral_events WHERE code = 'holly-hjkl' AND type = 'reward_due'`)).rows[0].n, 0);
+  await RL.runSweep({ ids: [ref.id] });
+  assert.equal(mails.slice(before).filter((m) => m.to === 'holly@interimprograms.com').length, 1, 'once only');
+  await pool.query(`UPDATE referral_settings SET settings = settings - 'kinds' WHERE id = 'pd'`); RL.__resetSettings();
+});
+
 await t('materials: per referrer type, texts filled with their link, downloads counted, QR code', async () => {
   await pool.query('TRUNCATE referral_materials');
   await pool.query(`INSERT INTO referral_materials (title, mode, url, file_name, file_size, kinds, sort) VALUES
